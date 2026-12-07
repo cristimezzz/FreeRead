@@ -10,9 +10,8 @@ import re
 from html.parser import HTMLParser
 
 from freeread.domain.ir.models import BlockType
-from freeread.infra.parsers.base import ParserCaps, RawLayout
+from freeread.infra.parsers.base import RawLayout
 from freeread.infra.parsers.normalize_common import RawBlock, build_document
-from freeread.infra.parsers.subprocess_engine import SubprocessParser
 
 TYPE_MAP = {
     "Text": BlockType.PARAGRAPH,
@@ -34,12 +33,6 @@ TYPE_MAP = {
 }
 DROP = {"PageHeader", "PageFooter", "Line", "Span", "Char"}
 GROUPS = {"ListGroup", "PictureGroup", "FigureGroup", "TableGroup", "Page", "Document"}
-
-
-def marker_parser() -> SubprocessParser:
-    return SubprocessParser(
-        "marker", ParserCaps(formulas=True, tables=True, ocr=True, needs_gpu=False)
-    )
 
 
 class _Segmenter(HTMLParser):

@@ -16,7 +16,7 @@
 import asyncio
 import re
 import time
-from collections.abc import AsyncIterator
+from collections.abc import AsyncGenerator
 from typing import Any, Literal
 
 from pydantic import BaseModel
@@ -210,7 +210,7 @@ class QAService:
         parent_id: str | None = None,
         anchor: str | None = None,
         regenerate: bool = False,
-    ) -> AsyncIterator[Event]:
+    ) -> AsyncGenerator[Event, None]:
         """在 parent_id 下提问（None 为新的根）。regenerate：重答同一问题，不用缓存。"""
         started = time.perf_counter()
         question = question.strip()
