@@ -8,14 +8,13 @@ import json
 import re
 
 from freeread.domain.ir.models import BlockType
-from freeread.infra.parsers.base import ParserCaps, RawLayout
+from freeread.infra.parsers.base import RawLayout
 from freeread.infra.parsers.normalize_common import (
     BBox,
     RawBlock,
     build_document,
     merge_continuations,
 )
-from freeread.infra.parsers.subprocess_engine import SubprocessParser
 
 # 子图标号："a" "(b)" "C." "(iv)"
 SUBFIG_LABEL_RE = re.compile(r"^\s*[(\[]?([A-Za-z]|[ivx]{1,4})[)\]]?[.:]?\s*$")
@@ -49,12 +48,6 @@ PART_MAP = {
     "code_body": BlockType.CODE,
     "algorithm_body": BlockType.CODE,
 }
-
-
-def mineru_parser() -> SubprocessParser:
-    return SubprocessParser(
-        "mineru", ParserCaps(formulas=True, tables=True, ocr=True, needs_gpu=False)
-    )
 
 
 def _segments(content) -> list[tuple[str, str]]:

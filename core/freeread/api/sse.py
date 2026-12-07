@@ -5,12 +5,17 @@
 
 import asyncio
 import json
-from collections.abc import AsyncIterator, Awaitable, Callable
+from collections.abc import AsyncGenerator, AsyncIterator, Awaitable, Callable
 from typing import Any
 
+from anyio import CancelScope
 from fastapi.responses import StreamingResponse
+from pydantic import BaseModel
+from starlette.types import Receive, Scope, Send
 
 from freeread.infra.jobs.events import EventBus
+from freeread.infra.llm.errors import LLMError
+from freeread.services.llm_preflight import PreflightError
 
 HEARTBEAT_SECONDS = 15.0
 
@@ -51,3 +56,39 @@ async def bus_stream(
 
 def sse_response(stream: AsyncIterator[str]) -> StreamingResponse:
     return StreamingResponse(stream, media_type="text/event-stream", headers=SSE_HEADERS)
+
+
+class _ModelStreamResponse(StreamingResponse):
+    def __init__(self, stream: AsyncGenerator[str, None]) -> None:
+        super().__init__(stream, media_type="text/event-stream", headers=SSE_HEADERS)
+        self._stream = stream
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        try:
+            await super().__call__(scope, receive, send)
+        finally:
+            # 连接可能在发送事件时断开，此时生成器仍停在 yield。
+            with CancelScope(shield=True):
+                await self._stream.aclose()
+
+
+def model_sse_response(
+    events: AsyncGenerator[tuple[str, BaseModel], None],
+    is_disconnected: Callable[[], Awaitable[bool]],
+) -> StreamingResponse:
+    async def stream() -> AsyncGenerator[str, None]:
+        try:
+            async for name, payload in events:
+                if await is_disconnected():
+                    break
+                yield encode(name, payload.model_dump(mode="json"))
+        except PreflightError as e:
+            yield encode("error", {"code": e.code, "message": str(e), "provider_id": e.provider_id})
+        except LLMError as e:
+            yield encode("error", {"code": "llm_error", "message": str(e), "provider_id": None})
+        finally:
+            with CancelScope(shield=True):
+                await events.aclose()
+        yield encode("done", {})
+
+    return _ModelStreamResponse(stream())

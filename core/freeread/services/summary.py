@@ -11,7 +11,7 @@
 import asyncio
 import logging
 import time
-from collections.abc import AsyncIterator, Callable
+from collections.abc import AsyncGenerator, Callable
 from typing import Any, Literal, TypeVar
 
 from pydantic import BaseModel
@@ -145,7 +145,7 @@ class SummaryService:
 
     async def generate(
         self, doc_id: str, template_id: str, lang: str | None = None
-    ) -> AsyncIterator[Event]:
+    ) -> AsyncGenerator[Event, None]:
         started = time.perf_counter()
         template = self.template(template_id)
         lang = lang or self._settings.get().target_lang

@@ -1,10 +1,15 @@
 import asyncio
 
+import pytest
 from fastapi.testclient import TestClient
+from pydantic import BaseModel
+from starlette.requests import ClientDisconnect
 
-from freeread.api.sse import bus_stream
+from freeread.api.sse import bus_stream, model_sse_response
 from freeread.infra.jobs.events import EventBus
+from freeread.infra.llm.errors import LLMError
 from freeread.main import create_app
+from freeread.services.llm_preflight import PreflightError
 from tests.conftest import AUTH
 
 PROVIDER = {"id": "deepseek", "name": "DeepSeek", "base_url": "https://api.deepseek.com/v1"}
@@ -141,6 +146,86 @@ async def test_bus_publish_from_worker_thread():
         await asyncio.to_thread(bus.publish, "job", {"id": "x"})
         event = await asyncio.wait_for(sub.get(), 1)
     assert event.data == {"id": "x"}
+
+
+@pytest.mark.parametrize("failure", ["preflight", "model", "none"])
+async def test_model_sse_events(failure):
+    class Payload(BaseModel):
+        text: str
+
+    async def events():
+        if failure == "preflight":
+            raise PreflightError("missing_api_key", "缺少密钥", provider_id="test")
+        yield "delta", Payload(text="正文")
+        if failure == "model":
+            raise LLMError("模型错误")
+
+    chunks = [chunk async for chunk in model_sse_response(events(), _connected).body_iterator]
+    if failure == "preflight":
+        assert chunks[:-1] == [
+            (
+                'event: error\ndata: {"code": "missing_api_key", "message": "缺少密钥", '
+                '"provider_id": "test"}\n\n'
+            )
+        ]
+    else:
+        assert chunks[0] == 'event: delta\ndata: {"text": "正文"}\n\n'
+        assert chunks[1:-1] == (
+            [
+                'event: error\ndata: {"code": "llm_error", "message": "模型错误", "provider_id": null}\n\n'
+            ]
+            if failure == "model"
+            else []
+        )
+    assert chunks[-1] == "event: done\ndata: {}\n\n"
+
+
+async def _connected():
+    return False
+
+
+@pytest.mark.parametrize("disconnect", ["receive", "send", "cancel"])
+async def test_model_sse_closes_service_during_send(disconnect):
+    class Payload(BaseModel):
+        text: str
+
+    sending = asyncio.Event()
+    closed = asyncio.Event()
+
+    async def events():
+        try:
+            yield "delta", Payload(text="正文")
+        finally:
+            await asyncio.sleep(0)
+            closed.set()
+
+    async def receive():
+        await sending.wait()
+        return {"type": "http.disconnect"}
+
+    async def send(message):
+        if message["type"] == "http.response.body":
+            assert message["body"].startswith(b"event: delta\n")
+            sending.set()
+            if disconnect == "send":
+                raise OSError("client disconnected")
+            await asyncio.Future()
+
+    response = model_sse_response(events(), _connected)
+    scope = {"type": "http", "asgi": {"spec_version": "2.3" if disconnect == "receive" else "2.4"}}
+    async with asyncio.timeout(1):
+        if disconnect == "cancel":
+            task = asyncio.create_task(response(scope, receive, send))
+            await sending.wait()
+            task.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await task
+        elif disconnect == "send":
+            with pytest.raises(ClientDisconnect):
+                await response(scope, receive, send)
+        else:
+            await response(scope, receive, send)
+    assert closed.is_set()
 
 
 def test_consent_is_revoked_when_provider_base_url_changes_or_is_removed(client):

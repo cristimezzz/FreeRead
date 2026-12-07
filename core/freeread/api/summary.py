@@ -1,7 +1,6 @@
 """分层总结：模板、已有总结、生成（SSE）。"""
 
 import asyncio
-from collections.abc import AsyncIterator
 from typing import Annotated
 
 from fastapi import APIRouter, HTTPException, Query, Request
@@ -9,10 +8,8 @@ from fastapi.responses import StreamingResponse
 from pydantic import BaseModel
 
 from freeread.api.deps import Ctx
-from freeread.api.sse import encode, sse_response
-from freeread.infra.llm.errors import LLMError
+from freeread.api.sse import model_sse_response
 from freeread.services.doc_blocks import DocumentNotReady
-from freeread.services.llm_preflight import PreflightError
 from freeread.services.summary import SummaryOut, TemplateOut
 
 router = APIRouter(tags=["summary"])
@@ -58,19 +55,5 @@ async def generate_summary(ctx: Ctx, doc_id: str, body: SummaryRequest, request:
     except LookupError as e:
         raise HTTPException(404, str(e)) from e
 
-    async def stream() -> AsyncIterator[str]:
-        events = ctx.summary.generate(doc_id, body.template_id, body.lang)
-        try:
-            async for name, payload in events:
-                if await request.is_disconnected():
-                    break
-                yield encode(name, payload.model_dump(mode="json"))
-        except PreflightError as e:  # 含 SummaryError
-            yield encode("error", {"code": e.code, "message": str(e), "provider_id": e.provider_id})
-        except LLMError as e:
-            yield encode("error", {"code": "llm_error", "message": str(e), "provider_id": None})
-        finally:
-            await events.aclose()
-        yield encode("done", {})
-
-    return sse_response(stream())
+    events = ctx.summary.generate(doc_id, body.template_id, body.lang)
+    return model_sse_response(events, request.is_disconnected)
