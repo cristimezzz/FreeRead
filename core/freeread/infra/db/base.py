@@ -19,7 +19,7 @@ NAMING_CONVENTION = {
 }
 
 
-# 虚拟表（FTS5、sqlite-vec）及其影子表不由 ORM 描述，autogenerate / 一致性检查时忽略。
+# 全文内容表、虚拟表（FTS5、sqlite-vec）及其影子表由迁移或运行时 SQL 管理。
 VIRTUAL_TABLE_PREFIXES = ("blocks_fts", "vec_chunks")
 
 

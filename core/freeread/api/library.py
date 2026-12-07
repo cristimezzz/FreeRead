@@ -4,7 +4,7 @@ from pathlib import Path
 from typing import Annotated, Literal
 
 from fastapi import APIRouter, HTTPException, Query, Response
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 
 from freeread.api.deps import Ctx
 from freeread.infra.jobs.queue import JobOut
@@ -34,6 +34,15 @@ class ImportFileRequest(BaseModel):
 class ImportFileResult(BaseModel):
     item: ItemDetail
     created: bool
+
+
+class ImportFilesRequest(BaseModel):
+    paths: list[str] = Field(max_length=100)
+
+
+class ImportFileError(BaseModel):
+    path: str
+    error: str
 
 
 @router.get("/collections", response_model=list[CollectionOut])
@@ -91,3 +100,17 @@ def import_file(ctx: Ctx, body: ImportFileRequest) -> ImportFileResult:
     except InvalidImportError as e:
         raise HTTPException(400, str(e)) from e
     return ImportFileResult(item=ctx.library.get_item(item_id), created=created)
+
+
+@router.post("/import-files", response_model=list[ImportFileResult | ImportFileError])
+def import_files(ctx: Ctx, body: ImportFilesRequest) -> list[ImportFileResult | ImportFileError]:
+    """批量导入本地 PDF，按输入顺序返回现有导入结果或单项错误。"""
+    results = ctx.library.import_files([Path(path) for path in body.paths])
+    ids = [result[0] for result in results if not isinstance(result, InvalidImportError)]
+    items = ctx.library.get_items(ids)
+    return [
+        ImportFileError(path=path, error=str(result))
+        if isinstance(result, InvalidImportError)
+        else ImportFileResult(item=items[result[0]], created=result[1])
+        for path, result in zip(body.paths, results, strict=True)
+    ]

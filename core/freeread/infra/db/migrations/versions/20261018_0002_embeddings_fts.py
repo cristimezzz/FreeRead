@@ -46,7 +46,12 @@ def upgrade() -> None:
         )
 
     bind = op.get_bind()
-    bind.execute(sa.text(fts.CREATE_SQL))
+    bind.execute(
+        sa.text(
+            "CREATE VIRTUAL TABLE blocks_fts USING fts5("
+            "text, doc_id UNINDEXED, block_id UNINDEXED, tokenize='trigram')"
+        )
+    )
 
     # 回填已有文档的全文索引（占位符展开要用 Python，不能只写 INSERT ... SELECT）
     blocks = sa.table(
@@ -63,7 +68,12 @@ def upgrade() -> None:
     for r in bind.execute(sa.select(blocks).order_by(blocks.c.doc_id, blocks.c.ord)):
         by_doc.setdefault(r.doc_id, []).append(SimpleNamespace(**r._mapping))
     for doc_id, rows in by_doc.items():
-        fts.replace_doc(bind, doc_id, rows)
+        records = fts.index_rows(doc_id, rows)
+        if records:
+            bind.execute(
+                sa.text("INSERT INTO blocks_fts(text, doc_id, block_id) VALUES (:t, :d, :b)"),
+                records,
+            )
 
 
 def downgrade() -> None:

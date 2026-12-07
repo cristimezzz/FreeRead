@@ -792,6 +792,77 @@
         }
       }
     },
+    "/library/import-files": {
+      "post": {
+        "tags": [
+          "library"
+        ],
+        "summary": "Import Files",
+        "description": "批量导入本地 PDF，按输入顺序返回现有导入结果或单项错误。",
+        "operationId": "import_files_library_import_files_post",
+        "parameters": [
+          {
+            "name": "x-freeread-token",
+            "in": "header",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "X-Freeread-Token"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ImportFilesRequest"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "array",
+                  "items": {
+                    "anyOf": [
+                      {
+                        "$ref": "#/components/schemas/ImportFileResult"
+                      },
+                      {
+                        "$ref": "#/components/schemas/ImportFileError"
+                      }
+                    ]
+                  },
+                  "title": "Response Import Files Library Import Files Post"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/parsers": {
       "get": {
         "tags": [
@@ -4964,6 +5035,24 @@
         "type": "object",
         "title": "HTTPValidationError"
       },
+      "ImportFileError": {
+        "properties": {
+          "path": {
+            "type": "string",
+            "title": "Path"
+          },
+          "error": {
+            "type": "string",
+            "title": "Error"
+          }
+        },
+        "type": "object",
+        "required": [
+          "path",
+          "error"
+        ],
+        "title": "ImportFileError"
+      },
       "ImportFileRequest": {
         "properties": {
           "path": {
@@ -4993,6 +5082,23 @@
           "created"
         ],
         "title": "ImportFileResult"
+      },
+      "ImportFilesRequest": {
+        "properties": {
+          "paths": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array",
+            "maxItems": 100,
+            "title": "Paths"
+          }
+        },
+        "type": "object",
+        "required": [
+          "paths"
+        ],
+        "title": "ImportFilesRequest"
       },
       "ItemDetail": {
         "properties": {

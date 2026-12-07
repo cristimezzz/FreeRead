@@ -9,7 +9,7 @@ from typing import Any
 
 from pydantic import BaseModel, ConfigDict
 from sqlalchemy import ColumnElement, select, update
-from sqlalchemy.orm import aliased
+from sqlalchemy.orm import Session, aliased
 
 from freeread.infra.db.base import utcnow
 from freeread.infra.db.engine import SessionFactory
@@ -64,13 +64,33 @@ class JobQueue:
     def enqueue_many(
         self, kind: str, payloads: list[dict[str, Any]], depends_on: str | None = None
     ) -> list[JobOut]:
-        rows = [JobRow(kind=kind, payload=payload, depends_on=depends_on) for payload in payloads]
         with self._sessions.begin() as s:
-            s.add_all(rows)
-            s.flush()
-            for row in rows:
-                s.refresh(row)
-            return [self._emit(row) for row in rows]
+            jobs = self.insert_many(s, kind, payloads, depends_on)
+        self.publish_enqueued(jobs)
+        return jobs
+
+    @staticmethod
+    def insert_many(
+        s: Session, kind: str, payloads: list[dict[str, Any]], depends_on: str | None = None
+    ) -> list[JobOut]:
+        """在调用方的事务内入队，由调用方提交后发布事件。"""
+        if not payloads:
+            return []
+        rows = [JobRow(kind=kind, payload=payload, depends_on=depends_on) for payload in payloads]
+        s.add_all(rows)
+        s.flush()
+        by_id = {}
+        for start in range(0, len(rows), 250):
+            ids = [row.id for row in rows[start : start + 250]]
+            by_id.update(
+                (row.id, JobOut.model_validate(row))
+                for row in s.scalars(select(JobRow).where(JobRow.id.in_(ids)))
+            )
+        return [by_id[row.id] for row in rows]
+
+    def publish_enqueued(self, jobs: list[JobOut]) -> None:
+        for job in jobs:
+            self._bus.publish("job", job.model_dump(mode="json"))
 
     def get(self, job_id: str) -> JobOut | None:
         with self._sessions() as s:
@@ -111,6 +131,12 @@ class JobQueue:
                 .values(status=JobStatus.QUEUED, started_at=None)
             )
             return result.rowcount
+
+    def queued_kinds(self) -> set[str]:
+        with self._sessions() as s:
+            return set(
+                s.scalars(select(JobRow.kind).where(JobRow.status == JobStatus.QUEUED).distinct())
+            )
 
     def claim_next(
         self,
@@ -178,12 +204,18 @@ class JobQueue:
             self._emit(row)
 
     def finish(
-        self, job_id: str, status: JobStatus, error: str | None = None, message: str | None = None
+        self,
+        job_id: str,
+        status: JobStatus,
+        error: str | None = None,
+        message: str | None = None,
+        *,
+        only_running: bool = False,
     ) -> JobOut | None:
         """running → done / failed / cancelled；也用于失败重试时放回 queued。"""
         with self._sessions.begin() as s:
             row = s.get(JobRow, job_id)
-            if row is None:
+            if row is None or (only_running and row.status != JobStatus.RUNNING):
                 return None
             row.status = status
             row.error = error

@@ -9,6 +9,7 @@ from pydantic import BaseModel
 
 from freeread.api.deps import Ctx
 from freeread.infra.jobs.queue import JobOut
+from freeread.infra.parsers.pymupdf_fast import PYMUPDF_LOCK
 from freeread.services.parse import (
     ASSET_DPI,
     DocumentOut,
@@ -95,7 +96,7 @@ def get_figure_crop(ctx: Ctx, doc_id: str, page: int, x0: float, y0: float, x1: 
     if path is None:
         raise HTTPException(404, "pdf file missing")
     try:
-        with pymupdf.open(path) as pdf:
+        with PYMUPDF_LOCK, pymupdf.open(path) as pdf:
             if not 0 <= page < pdf.page_count:
                 raise HTTPException(404, "pdf page not found")
             pdf_page = pdf[page]
