@@ -1,7 +1,7 @@
 """块级全文索引 blocks_fts（FTS5，trigram 分词）。
 
 trigram 对中文不需要分词，按子串匹配；代价是少于 3 个字符的词搜不到，这种查询退回 LIKE。
-表在迁移 0002 中创建，由 ParseService 在替换 blocks 的同一事务里维护。
+内容表按 doc_id 索引，由 ParseService 在替换 blocks 的同一事务里维护。
 """
 
 import re
@@ -25,11 +25,6 @@ STOPWORDS = frozenset(
      "what", "when", "where", "which", "who", "why", "will", "with"}
 )  # fmt: skip
 
-CREATE_SQL = (
-    "CREATE VIRTUAL TABLE IF NOT EXISTS blocks_fts USING fts5("
-    "text, doc_id UNINDEXED, block_id UNINDEXED, tokenize='trigram')"
-)
-
 
 @dataclass
 class FtsHit:
@@ -39,9 +34,8 @@ class FtsHit:
     score: float  # 越大越相关
 
 
-def replace_doc(s: Session, doc_id: str, blocks: Iterable) -> int:
+def index_rows(doc_id: str, blocks: Iterable) -> list[dict[str, str]]:
     """blocks 的元素需有 id / block_id、type、text、inlines、html 属性（IR Block 或 BlockRow）。"""
-    s.execute(text("DELETE FROM blocks_fts WHERE doc_id = :d"), {"d": doc_id})
     rows = []
     for b in blocks:
         type_ = getattr(b.type, "value", b.type)
@@ -51,13 +45,22 @@ def replace_doc(s: Session, doc_id: str, blocks: Iterable) -> int:
         body = block_plain_text(type_, b.text or "", inlines, b.html)
         if body:
             rows.append({"t": body, "d": doc_id, "b": getattr(b, "block_id", None) or b.id})
+    return rows
+
+
+def replace_doc(s: Session, doc_id: str, blocks: Iterable) -> int:
+    rows = index_rows(doc_id, blocks)
+    delete_doc(s, doc_id)
     if rows:
-        s.execute(text("INSERT INTO blocks_fts(text, doc_id, block_id) VALUES (:t, :d, :b)"), rows)
+        s.execute(
+            text("INSERT INTO blocks_fts_source(text, doc_id, block_id) VALUES (:t, :d, :b)"),
+            rows,
+        )
     return len(rows)
 
 
 def delete_doc(s: Session, doc_id: str) -> None:
-    s.execute(text("DELETE FROM blocks_fts WHERE doc_id = :d"), {"d": doc_id})
+    s.execute(text("DELETE FROM blocks_fts_source WHERE doc_id = :d"), {"d": doc_id})
 
 
 def query_terms(query: str) -> list[str]:
@@ -100,7 +103,9 @@ def _search_like(s: Session, terms: list[str], doc_id: str | None, k: int) -> li
         conds += " AND doc_id = :d"
         params["d"] = doc_id
     rows = s.execute(
-        text(f"SELECT doc_id, block_id, text FROM blocks_fts WHERE {conds} LIMIT :k"),
+        text(
+            f"SELECT doc_id, block_id, text FROM blocks_fts_source WHERE {conds} ORDER BY rowid LIMIT :k"
+        ),
         params | {"k": k},
     ).all()
     return [FtsHit(d, b, highlight(body, terms), 1.0) for d, b, body in rows]

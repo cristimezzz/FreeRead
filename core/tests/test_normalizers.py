@@ -2,6 +2,7 @@
 以及各引擎在该 PDF 上录制的原生输出（tests/fixtures/raw/<engine>/）。"""
 
 import json
+from collections import Counter
 from pathlib import Path
 
 import pytest
@@ -78,6 +79,16 @@ def test_pymupdf_fast_on_synthetic_pdf():
     order = {b.text: b.order for b in doc.blocks}
     fig_cap = next(b.order for b in doc.blocks if b.label == "Figure 1")
     assert order["2 Method"] < fig_cap
+
+
+@pytest.mark.parametrize(
+    ("sizes", "expected"),
+    [({18.0: 2, 10.0: 4}, 10.0), ({18.0: 2, 10.0: 2}, 14.0), ({18.0: 3, 10.0: 2}, 18.0)],
+)
+def test_pymupdf_font_median_is_weighted_by_character_count(sizes, expected):
+    from freeread.infra.parsers.pymupdf_fast import _median_font_size
+
+    assert _median_font_size(Counter(sizes), sum(sizes.values())) == expected
 
 
 def _engine_fixture(engine: str, filename: str):

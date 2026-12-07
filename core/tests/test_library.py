@@ -4,6 +4,7 @@ from pathlib import Path
 
 import pytest
 
+from freeread.context import AppContext
 from freeread.infra.db.models import (
     AttachmentRow,
     CollectionRow,
@@ -387,6 +388,69 @@ def test_import_file_via_api(client, tmp_path):
     assert bad.status_code == 400
 
 
+def test_import_files_reports_ordered_partial_success(client, tmp_path):
+    first = write_pdf(tmp_path / "first.pdf", "first PDF")
+    last = write_pdf(tmp_path / "last.pdf", "last PDF")
+    duplicate = tmp_path / "duplicate.pdf"
+    duplicate.write_bytes(first.read_bytes())
+    bad = tmp_path / "bad.pdf"
+    bad.write_text("not PDF")
+    paths = [str(p) for p in (first, bad, duplicate, last)]
+    response = client.post("/library/import-files", json={"paths": paths})
+    assert response.status_code == 200
+    a, error, b, c = response.json()
+    assert (a["created"], b["created"], c["created"]) == (True, False, True)
+    assert a["item"]["id"] == b["item"]["id"] != c["item"]["id"]
+    assert error["path"] == str(bad) and "不是 PDF" in error["error"]
+    assert (
+        client.post("/library/import-files", json={"paths": [str(first)] * 101}).status_code == 422
+    )
+    client.post(f"/library/items/{a['item']['id']}/archive").raise_for_status()
+    restored = client.post("/library/import-files", json={"paths": [str(duplicate)]}).json()[0]
+    assert restored["created"] and restored["item"]["id"] == a["item"]["id"]
+
+
+async def test_concurrent_import_keeps_one_item_and_resumes_after_restart(ctx, tmp_path):
+    src = write_pdf(tmp_path / "once.pdf", "restartable content")
+    first, second = await asyncio.gather(
+        asyncio.to_thread(ctx.library.import_files, [src, src]),
+        asyncio.to_thread(ctx.library.import_files, [src]),
+    )
+    assert len({item_id for item_id, _ in first + second}) == 1
+    assert sum(created for _, created in first + second) == 1
+    (job,) = ctx.jobs.list(kind="parse")
+    assert ctx.jobs.claim_next({"parse"}).id == job.id
+
+    reopened = AppContext.open(ctx.paths.root)
+    reopened.bus.bind_loop(asyncio.get_running_loop())
+    try:
+        await reopened.worker.start()
+        done = await wait_status(reopened, job.id, JobStatus.DONE)
+        assert done.attempts == 2
+        assert reopened.parse.get(job.payload["doc_id"]).parse_status == "ready"
+    finally:
+        await reopened.worker.stop()
+        reopened.close()
+
+
+async def test_sync_rolls_back_library_and_state_if_queue_insert_fails(ctx, zotero, monkeypatch):
+    use(ctx, zotero)
+    original = ctx.jobs.insert_many
+
+    def fail_after_insert(*args):
+        assert original(*args)
+        raise RuntimeError("queue insert failed")
+
+    monkeypatch.setattr(ctx.jobs, "insert_many", fail_after_insert)
+    async with ctx.bus.subscribe() as sub:
+        with pytest.raises(RuntimeError, match="queue insert failed"):
+            await ctx.library.sync_zotero()
+        assert sub.queue.empty()
+    assert ctx.jobs.list(kind="parse") == []
+    assert ctx.library.list_items().total == 0
+    assert ctx.library.sync_states() == []
+
+
 def test_archive_via_api(client, tmp_path):
     src = write_pdf(tmp_path / "paper.pdf", "content")
     item_id = client.post("/library/import-file", json={"path": str(src)}).json()["item"]["id"]
@@ -510,6 +574,22 @@ async def test_incremental_sync_skips_an_unchanged_item_with_a_missing_file(ctx,
     doc = ctx.library.list_items(q="Attention").items[0].documents[0]
     assert not doc.file_exists and doc.doc_id not in parse_jobs(ctx)
     assert len(result.parse_jobs) == 1  # ROOT 下另一篇有 PDF 的文献照常排队
+
+
+async def test_incremental_scope_can_parse_from_another_items_copy(ctx, inc):
+    use(ctx, inc)
+    copy = inc.files["ATT_C"].with_name("shared.pdf")
+    copy.write_bytes(inc.files["ATT_A"].read_bytes())
+    inc.files["ATT_COPY"] = copy
+    inc.items[-1].attachments.append(pdf_att("ATT_COPY"))  # 独立条目在 ROOT 和 OTHER 之外
+    await ctx.library.sync_zotero("OTHER")
+    inc.files["ATT_A"].unlink()
+
+    result = await ctx.library.sync_zotero("ROOT")
+
+    assert not result.full
+    assert len(result.parse_jobs) == 2
+    assert doc_id_for(sha256_file(copy)) in parse_jobs(ctx)
 
 
 def test_sync_request_full_and_state_api(client, inc):

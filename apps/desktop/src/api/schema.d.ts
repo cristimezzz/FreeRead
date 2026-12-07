@@ -222,6 +222,26 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/library/import-files": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Import Files
+         * @description 批量导入本地 PDF，按输入顺序返回现有导入结果或单项错误。
+         */
+        post: operations["import_files_library_import_files_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/parsers": {
         parameters: {
             query?: never;
@@ -1436,6 +1456,13 @@ export interface components {
             /** Detail */
             detail?: components["schemas"]["ValidationError"][];
         };
+        /** ImportFileError */
+        ImportFileError: {
+            /** Path */
+            path: string;
+            /** Error */
+            error: string;
+        };
         /** ImportFileRequest */
         ImportFileRequest: {
             /** Path */
@@ -1446,6 +1473,11 @@ export interface components {
             item: components["schemas"]["ItemDetail"];
             /** Created */
             created: boolean;
+        };
+        /** ImportFilesRequest */
+        ImportFilesRequest: {
+            /** Paths */
+            paths: string[];
         };
         /** ItemDetail */
         ItemDetail: {
@@ -2457,6 +2489,41 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["ImportFileResult"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    import_files_library_import_files_post: {
+        parameters: {
+            query?: never;
+            header?: {
+                "x-freeread-token"?: string | null;
+            };
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["ImportFilesRequest"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": (components["schemas"]["ImportFileResult"] | components["schemas"]["ImportFileError"])[];
                 };
             };
             /** @description Validation Error */

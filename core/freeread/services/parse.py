@@ -15,8 +15,10 @@ import shutil
 from collections import defaultdict
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
+from itertools import chain
 from pathlib import Path
 from threading import Lock
+from time import monotonic
 from typing import Any, Literal
 
 from pydantic import BaseModel, ConfigDict
@@ -39,6 +41,7 @@ from freeread.infra.jobs.queue import JobOut, JobQueue, JobStatus
 from freeread.infra.jobs.worker import JobContext
 from freeread.infra.parsers.base import RawLayout
 from freeread.infra.parsers.installer import ENGINE_PACKAGES, EngineInstaller
+from freeread.infra.parsers.pymupdf_fast import PYMUPDF_LOCK
 from freeread.infra.parsers.registry import EngineSpec, ParserRegistry
 from freeread.infra.search import fts
 from freeread.services.annotations import migrate_annotations
@@ -50,6 +53,7 @@ from freeread.services.summary import migrate_summaries
 log = logging.getLogger(__name__)
 
 ASSET_DPI = 150
+FAST_PARSE_PROGRESS_INTERVAL = 0.2
 Progress = Callable[[float, str | None], Awaitable[None]]
 
 
@@ -335,11 +339,21 @@ class ParseService:
     async def _run_job(self, ctx: JobContext, engine: str) -> None:
         p = ctx.job.payload
         doc_id = p["doc_id"]
+        # 快速任务在很短时间内连跨多个阶段，合并中间进度，保留运行与完成事件。
+        last_report = monotonic()
+
+        async def report_fast(progress: float, message: str | None) -> None:
+            nonlocal last_report
+            now = monotonic()
+            if now - last_report >= FAST_PARSE_PROGRESS_INTERVAL:
+                last_report = now
+                await ctx.report(progress, message)
+
         try:
             outcome = await self.run(
                 doc_id,
                 engine,
-                ctx.report,
+                report_fast if engine == "pymupdf" else ctx.report,
                 force=p.get("force", False),
                 partition=ctx.partition,
             )
@@ -349,9 +363,9 @@ class ParseService:
             return
         except _MissingPdfError:
             await asyncio.to_thread(self._publish_document, doc_id)
-            await ctx.report(1.0, "无 PDF，已跳过解析")
+            ctx.completion_message = "无 PDF，已跳过解析"
             return
-        await ctx.report(1.0, outcome.summary())
+        ctx.completion_message = outcome.summary()
         await self._after_parse(doc_id, outcome)
         if ctx.job.kind == "parse" and "engine" not in p:
             await asyncio.to_thread(self._chain_hq, doc_id)
@@ -447,31 +461,50 @@ class ParseService:
 
         await progress(0.85, "规范化为 IR")
         doc, problems = await asyncio.to_thread(_normalize, spec, raw, info.pdf_sha256)
-        await asyncio.to_thread(_render_assets, doc, info.pdf, doc_dir / "assets")
+        assets_dir = doc_dir / "assets"
+        if doc.assets or assets_dir.exists():
+            await asyncio.to_thread(_render_assets, doc, info.pdf, assets_dir)
         await progress(0.95, "写入文献库")
-        migrated, stale = await asyncio.to_thread(self._store, info, spec, raw, doc)
-        self._publish_document(info.doc_id)
+        migrated, stale, out = await asyncio.to_thread(self._store, info, spec, raw, doc)
+        self._bus.publish("document", out.model_dump(mode="json"))
         if problems:
             log.info("%s: %d IR problems from %s", info.doc_id, len(problems), spec.name)
         return ParseOutcome(status, len(doc.blocks), migrated, stale, len(problems))
 
     def _load(self, doc_id: str) -> _DocInfo:
         with self._sessions() as s:
-            row = s.get(DocumentRow, doc_id)
-            if row is None:
+            rows = s.execute(
+                select(DocumentRow, AttachmentRow.path)
+                .outerjoin(AttachmentRow, AttachmentRow.doc_id == DocumentRow.doc_id)
+                .where(DocumentRow.doc_id == doc_id)
+            )
+            first = next(rows, None)
+            if first is None:
                 raise LookupError(f"文档 {doc_id} 不存在")
-            info = (row.pdf_sha256, row.parse_status, row.parser_engine, row.normalizer_version)
-        pdf = self.pdf_path(doc_id)
-        if pdf is None:
-            raise _MissingPdfError(f"找不到文档 {doc_id} 的 PDF 文件")
-        return _DocInfo(doc_id, *info, pdf=pdf)
+            row, first_path = first
+            for path in chain((first_path,), (path for _, path in rows)):
+                if path is not None and (pdf := Path(path)).is_file():
+                    return _DocInfo(
+                        doc_id,
+                        row.pdf_sha256,
+                        row.parse_status,
+                        row.parser_engine,
+                        row.normalizer_version,
+                        pdf,
+                    )
+        raise _MissingPdfError(f"找不到文档 {doc_id} 的 PDF 文件")
 
     def _set_status(self, doc_id: str, status: str) -> None:
         with self._sessions.begin() as s:
-            s.execute(
-                update(DocumentRow).where(DocumentRow.doc_id == doc_id).values(parse_status=status)
+            row = s.scalar(
+                update(DocumentRow)
+                .where(DocumentRow.doc_id == doc_id)
+                .values(parse_status=status)
+                .returning(DocumentRow)
             )
-        self._publish_document(doc_id)
+            out = DocumentOut.model_validate(row) if row else None
+        if out:
+            self._bus.publish("document", out.model_dump(mode="json"))
 
     def _publish_document(self, doc_id: str) -> None:
         out = self.get(doc_id)
@@ -480,11 +513,28 @@ class ParseService:
 
     def _store(
         self, info: _DocInfo, spec: EngineSpec, raw: RawLayout, doc: Document
-    ) -> tuple[int, int]:
+    ) -> tuple[int, int, DocumentOut]:
         """原子写 ir.json，替换 blocks（及全文索引），迁移译文、总结、问答、批注和图谱引用的块 ID。返回 (迁移数, 失效数)。"""
         ir_path = self.ir_path(info.doc_id)
         tmp = ir_path.with_suffix(".json.tmp")
         tmp.write_text(doc.model_dump_json(exclude_none=True), encoding="utf-8")
+        blocks = [
+            {
+                "doc_id": info.doc_id,
+                "block_id": b.id,
+                "ord": b.order,
+                "type": b.type.value,
+                "section_id": b.section_id,
+                "text": b.text,
+                "inlines": [il.model_dump(mode="json", exclude_none=True) for il in b.inlines],
+                "latex": b.latex,
+                "html": b.html,
+                "label": b.label,
+                "anchors": [a.model_dump(mode="json") for a in b.anchors],
+                "content_hash": b.content_hash,
+            }
+            for b in doc.blocks
+        ]
 
         with self._sessions.begin() as s:
             old = [
@@ -498,39 +548,31 @@ class ParseService:
                 migrate_qa(s, info.doc_id, mapping)
                 migrate_kg(s, info.doc_id, mapping)
                 migrate_annotations(s, info.doc_id, mapping, {b.id: b.text for b in doc.blocks})
-
-            s.execute(delete(BlockRow).where(BlockRow.doc_id == info.doc_id))
-            s.add_all(
-                BlockRow(
-                    doc_id=info.doc_id,
-                    block_id=b.id,
-                    ord=b.order,
-                    type=b.type.value,
-                    section_id=b.section_id,
-                    text=b.text,
-                    inlines=[il.model_dump(mode="json", exclude_none=True) for il in b.inlines],
-                    latex=b.latex,
-                    html=b.html,
-                    label=b.label,
-                    anchors=[a.model_dump(mode="json") for a in b.anchors],
-                    content_hash=b.content_hash,
-                )
-                for b in doc.blocks
-            )
+                s.execute(delete(BlockRow).where(BlockRow.doc_id == info.doc_id))
             fts.replace_doc(s, info.doc_id, doc.blocks)
-            row = s.get(DocumentRow, info.doc_id)
-            row.page_count = doc.source.page_count
-            row.ir_path = ir_path.relative_to(self._paths.root).as_posix()
-            row.ir_schema_version = IR_SCHEMA_VERSION
-            row.parser_engine = spec.name
-            row.parser_version = raw.engine_version
-            row.normalizer_version = spec.normalizer.version
-            row.language = doc.meta.language
-            row.parse_status = "ready"
+            if blocks:
+                s.connection().execute(BlockRow.__table__.insert(), blocks)
+            row = s.scalars(
+                update(DocumentRow)
+                .where(DocumentRow.doc_id == info.doc_id)
+                .values(
+                    page_count=doc.source.page_count,
+                    ir_path=ir_path.relative_to(self._paths.root).as_posix(),
+                    ir_schema_version=IR_SCHEMA_VERSION,
+                    parser_engine=spec.name,
+                    parser_version=raw.engine_version,
+                    normalizer_version=spec.normalizer.version,
+                    language=doc.meta.language,
+                    parse_status="ready",
+                )
+                .returning(DocumentRow)
+            ).one()
+            out = DocumentOut.model_validate(row)
             _backfill_titles(s, info.doc_id, doc.meta.title)
+            s.flush()
             # 文件替换放在事务里的最后一步：前面任何一步失败都会回滚，旧 ir.json 保持不变
             tmp.replace(ir_path)
-        return migrated, stale
+        return migrated, stale, out
 
 
 def _normalize(spec: EngineSpec, raw: RawLayout, pdf_sha256: str) -> tuple[Document, list[str]]:
@@ -540,12 +582,14 @@ def _normalize(spec: EngineSpec, raw: RawLayout, pdf_sha256: str) -> tuple[Docum
 
 def _render_assets(doc: Document, pdf: Path, assets_dir: Path) -> None:
     """按 bbox 从 PDF 页面截取图 / 表的图片（与引擎无关，快速模式也能显示图）。"""
-    import pymupdf
-
     if assets_dir.exists():
         shutil.rmtree(assets_dir)
+    if not doc.assets:
+        return
+    import pymupdf
+
     assets_dir.mkdir(parents=True)
-    with pymupdf.open(pdf) as pdf_doc:
+    with PYMUPDF_LOCK, pymupdf.open(pdf) as pdf_doc:
         for asset in doc.assets:
             if asset.page is None or asset.bbox is None or asset.page >= pdf_doc.page_count:
                 continue

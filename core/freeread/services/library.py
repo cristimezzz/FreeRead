@@ -14,19 +14,20 @@ import asyncio
 import hashlib
 import json
 import logging
-import shutil
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Iterable, Iterator
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
-from typing import Any, Literal
+from tempfile import TemporaryDirectory
+from typing import Any, Literal, TypeVar
 
 from pydantic import BaseModel
-from sqlalchemy import String, delete, func, select
+from sqlalchemy import Row, String, delete, func, insert, select, text, update
 from sqlalchemy.orm import Session
 
 from freeread.config import DataPaths
-from freeread.infra.db.base import utcnow
+from freeread.infra.db.base import new_ulid, utcnow
 from freeread.infra.db.engine import SessionFactory
 from freeread.infra.db.models import (
     AttachmentRow,
@@ -40,6 +41,7 @@ from freeread.infra.db.models import (
 )
 from freeread.infra.jobs.queue import JobOut, JobQueue, JobStatus
 from freeread.infra.jobs.worker import JobContext
+from freeread.infra.parsers.pymupdf_fast import PYMUPDF_LOCK
 from freeread.infra.zotero.base import (
     Collection,
     Item,
@@ -54,6 +56,17 @@ SOURCE_LABELS = {"zotero_local": "本地 API", "zotero_sqlite": "数据库快照
 FULL_SYNC_EVERY = timedelta(days=7)
 PDF_MAGIC = b"%PDF-"
 HASH_CHUNK = 1 << 20
+SQL_BATCH_SIZE = 250
+IMPORT_WRITE_SIZE = 25
+_import_readers = ThreadPoolExecutor(max_workers=4, thread_name_prefix="pdf-import")
+
+T = TypeVar("T")
+
+
+def _batches(values: list[T], size: int = SQL_BATCH_SIZE) -> Iterator[list[T]]:
+    for start in range(0, len(values), size):
+        yield values[start : start + size]
+
 
 ConnectorFactory = Callable[[], ZoteroConnector]
 Progress = Callable[[float, str | None], Awaitable[None]]
@@ -158,6 +171,32 @@ class _SyncRead:
     resolved: list[_ResolvedItem]
     missing: int
     version: int | None
+
+
+@dataclass
+class _StagedPdf:
+    source: Path
+    copy: Path
+    sha256: str
+
+
+def _stage_pdf(src: Path, dest: Path) -> _StagedPdf | InvalidImportError:
+    try:
+        if not src.is_file():
+            return InvalidImportError(f"文件不存在：{src}")
+        with src.open("rb") as source:
+            prefix = source.read(len(PDF_MAGIC))
+            if prefix != PDF_MAGIC:
+                return InvalidImportError(f"不是 PDF 文件：{src.name}")
+            digest = hashlib.sha256(prefix)
+            with dest.open("wb") as staged:
+                staged.write(prefix)
+                while chunk := source.read(HASH_CHUNK):
+                    digest.update(chunk)
+                    staged.write(chunk)
+    except (OSError, ValueError) as exc:
+        return InvalidImportError(f"无法读取或暂存 {src.name}：{exc}")
+    return _StagedPdf(src, dest, digest.hexdigest())
 
 
 def sha256_file(path: Path) -> str:
@@ -334,69 +373,37 @@ class LibraryService:
         live_keys: set[str] | None = None,
     ) -> SyncResult:
         result = SyncResult(source=source, full=full, collections=len(collections))
-        to_parse: set[str] = set()
         hashes = self._hash_attachments(resolved)
+        seen = {r.item.key for r in resolved}
+        live_attachments = {key for r in resolved for key, _ in r.pdfs}
         with self._sessions.begin() as s:
+            s.execute(text("BEGIN IMMEDIATE"))
             col_ids = self._upsert_collections(s, collections)
             if collection_key is not None and collection_key not in col_ids:
                 raise ValueError(f"Zotero 中没有分类 {collection_key}")
             scope = _descendants(collections, collection_key) if collection_key else None
+            for batch in _batches(resolved):
+                self._write_sync_batch(s, batch, col_ids, hashes, live_attachments, result)
 
-            seen: set[str] = set()
-            for r in resolved:
-                item = r.item
-                seen.add(item.key)
-                row = s.scalar(select(ItemRow).where(ItemRow.zotero_key == item.key))
-                if row is None:
-                    row = ItemRow(zotero_key=item.key, zotero_library_id="local")
-                    s.add(row)
-                    result.added += 1
-                elif row.zotero_version != item.version or row.status != "active":
-                    result.updated += 1
-                _fill_item(row, item)
-                s.flush()
-
-                s.execute(delete(ItemCollectionRow).where(ItemCollectionRow.item_id == row.id))
-                for key in dict.fromkeys(item.collection_keys):
-                    if key in col_ids:
-                        s.add(ItemCollectionRow(item_id=row.id, collection_id=col_ids[key]))
-                s.execute(delete(ItemTagRow).where(ItemTagRow.item_id == row.id))
-                for tag in dict.fromkeys(item.tags):
-                    s.add(ItemTagRow(item_id=row.id, tag=tag))
-
-                for att_key, path in r.pdfs:
-                    self._upsert_attachment(s, row.id, att_key, path, hashes[att_key])
-                # Zotero 里已删除（或文件已不在本地）的 PDF 附件不再挂在条目下，否则会打开到 404
-                result.removed_files += s.execute(
-                    delete(AttachmentRow).where(
-                        AttachmentRow.item_id == row.id,
-                        AttachmentRow.zotero_key.not_in([k for k, _ in r.pdfs]),
-                    )
-                ).rowcount
-
-            # Zotero 端删除（或移入回收站）的条目：全量时是这次没看到的，增量时是不在现存 key 里的
+            # 增量读取的现存 key 同时包含条目和附件。按主键成批更新，避免大库超过参数上限。
             alive = seen if full else (live_keys or set()) | seen
-            stale = s.scalars(
-                select(ItemRow).where(
-                    ItemRow.zotero_key.is_not(None),
-                    ItemRow.zotero_key.not_in(alive),
-                    ItemRow.status == "active",
-                )
-            ).all()
-            for row in stale:
-                row.status = "archived"
-            result.archived = len(stale)
-            if not full:  # 增量时没变的条目不在 resolved 里，被删的附件要单独清掉
-                result.removed_files += s.execute(
-                    delete(AttachmentRow).where(
-                        AttachmentRow.zotero_key.is_not(None),
-                        AttachmentRow.zotero_key.not_in(alive),
+            stale = [
+                id_
+                for id_, key in s.execute(
+                    select(ItemRow.id, ItemRow.zotero_key).where(
+                        ItemRow.zotero_key.is_not(None), ItemRow.status == "active"
                     )
-                ).rowcount
+                )
+                if key not in alive
+            ]
+            for ids in _batches(stale):
+                s.execute(update(ItemRow).where(ItemRow.id.in_(ids)).values(status="archived"))
+            result.archived = len(stale)
+            if not full:
+                result.removed_files += self._remove_stale_attachments(s, alive)
 
-            # 范围内（全部或该分类及子分类）现有条目的 PDF 都检查一遍是否需要解析：
-            # 增量时没变化的条目不在 resolved 里，但"同步此分类"仍要为它们建解析任务
-            docs = (
+            # 增量未返回的条目也可能在本次范围内，仍需为它们补排解析任务。
+            eligible = (
                 select(AttachmentRow.doc_id)
                 .join(ItemRow, ItemRow.id == AttachmentRow.item_id)
                 .where(
@@ -405,162 +412,292 @@ class LibraryService:
                     AttachmentRow.doc_id.is_not(None),
                 )
             )
-            if scope is not None:
-                docs = docs.join(ItemCollectionRow, ItemCollectionRow.item_id == ItemRow.id).where(
-                    ItemCollectionRow.collection_id.in_([col_ids[k] for k in scope])
+            # 同一文档可由多个附件指向，用任意仍可读的副本解析。
+            candidates = self._parse_candidates()
+            if scope is None:
+                jobs = self._insert_parse_jobs(
+                    s, s.execute(candidates.where(AttachmentRow.doc_id.in_(eligible)))
                 )
-            to_parse.update(s.scalars(docs).all())
+            else:
+                scoped = eligible.join(ItemCollectionRow, ItemCollectionRow.item_id == ItemRow.id)
+                paths = []
+                for ids in _batches([col_ids[k] for k in scope]):
+                    doc_ids = scoped.where(ItemCollectionRow.collection_id.in_(ids))
+                    paths.extend(s.execute(candidates.where(AttachmentRow.doc_id.in_(doc_ids))))
+                jobs = self._insert_parse_jobs(s, paths)
 
-            previous = s.get(SyncStateRow, source)
+            state = s.get(SyncStateRow, source)
+            if state is None:
+                state = SyncStateRow(source=source)
+                s.add(state)
             now = utcnow()
-            s.merge(
-                SyncStateRow(
-                    source=source,
-                    last_version=library_version,
-                    last_synced_at=now,
-                    last_full_sync_at=now if full else (previous and previous.last_full_sync_at),
-                )
-            )
-        result.parse_jobs = self._enqueue_parse(sorted(to_parse))
+            state.last_version = library_version
+            state.last_synced_at = now
+            if full:
+                state.last_full_sync_at = now
+        self._jobs.publish_enqueued(jobs)
+        result.parse_jobs = [job.id for job in jobs]
         return result
 
-    def _upsert_collections(self, s: Session, collections: list[Collection]) -> dict[str, str]:
+    @staticmethod
+    def _upsert_collections(s: Session, collections: list[Collection]) -> dict[str, str]:
         existing = {
             r.zotero_key: r
             for r in s.scalars(select(CollectionRow).where(CollectionRow.zotero_key.is_not(None)))
         }
-        ids: dict[str, str] = {}
+        rows = {}
         for c in collections:
             row = existing.pop(c.key, None)
             if row is None:
-                row = CollectionRow(zotero_key=c.key, name=c.name)
+                row = CollectionRow(id=new_ulid(), zotero_key=c.key)
                 s.add(row)
             row.name = c.name
-            s.flush()
-            ids[c.key] = row.id
+            rows[c.key] = row
+        # 新分类先落库，再设父键，兼容 Zotero 返回子分类在前的顺序。
+        s.flush()
+        ids = {key: row.id for key, row in rows.items()}
         for c in collections:
-            s.get(CollectionRow, ids[c.key]).parent_id = ids.get(c.parent_key or "")
-        for row in existing.values():  # Zotero 中已删除的分类
+            rows[c.key].parent_id = ids.get(c.parent_key or "")
+        for row in existing.values():
             s.delete(row)
         s.flush()
         return ids
 
+    def _write_sync_batch(
+        self,
+        s: Session,
+        batch: list[_ResolvedItem],
+        col_ids: dict[str, str],
+        hashes: dict[str, str],
+        live_attachments: set[str],
+        result: SyncResult,
+    ) -> None:
+        keys = [r.item.key for r in batch]
+        items = {
+            row.zotero_key: row
+            for row in s.scalars(select(ItemRow).where(ItemRow.zotero_key.in_(keys)))
+        }
+        links, tags, pdfs = [], [], {}
+        for resolved in batch:
+            item = resolved.item
+            row = items.get(item.key)
+            if row is None:
+                row = ItemRow(id=new_ulid(), zotero_key=item.key, zotero_library_id="local")
+                s.add(row)
+                items[item.key] = row
+                result.added += 1
+            elif row.zotero_version != item.version or row.status != "active":
+                result.updated += 1
+            _fill_item(row, item)
+            links.extend(
+                {"item_id": row.id, "collection_id": col_ids[key]}
+                for key in dict.fromkeys(item.collection_keys)
+                if key in col_ids
+            )
+            tags.extend({"item_id": row.id, "tag": tag} for tag in dict.fromkeys(item.tags))
+            pdfs.update((key, (row.id, path)) for key, path in resolved.pdfs)
+        s.flush()
+        item_ids = [row.id for row in items.values()]
+        s.execute(delete(ItemCollectionRow).where(ItemCollectionRow.item_id.in_(item_ids)))
+        s.execute(delete(ItemTagRow).where(ItemTagRow.item_id.in_(item_ids)))
+        if links:
+            s.execute(insert(ItemCollectionRow), links)
+        if tags:
+            s.execute(insert(ItemTagRow), tags)
+
+        attached = {
+            row.zotero_key: row
+            for keys in _batches(list(pdfs))
+            for row in s.scalars(select(AttachmentRow).where(AttachmentRow.zotero_key.in_(keys)))
+        }
+        self._ensure_documents(s, {doc_id_for(hashes[key]): hashes[key] for key in pdfs})
+        for key, (item_id, path) in pdfs.items():
+            row = attached.get(key)
+            if row is None:
+                row = AttachmentRow(zotero_key=key)
+                s.add(row)
+            row.sha256 = hashes[key]
+            row.item_id = item_id
+            row.path = str(path)
+            row.content_type = "application/pdf"
+            row.doc_id = doc_id_for(hashes[key])
+        s.flush()
+        result.removed_files += self._remove_stale_attachments(s, live_attachments, item_ids)
+
+    @staticmethod
+    def _remove_stale_attachments(
+        s: Session, alive: set[str], item_ids: list[str] | None = None
+    ) -> int:
+        query = select(AttachmentRow.id, AttachmentRow.zotero_key)
+        if item_ids is None:
+            query = query.where(AttachmentRow.zotero_key.is_not(None))
+        else:
+            query = query.where(AttachmentRow.item_id.in_(item_ids))
+        stale = [id_ for id_, key in s.execute(query) if key is not None and key not in alive]
+        for ids in _batches(stale):
+            s.execute(delete(AttachmentRow).where(AttachmentRow.id.in_(ids)))
+        return len(stale)
+
     def _hash_attachments(self, resolved: list[_ResolvedItem]) -> dict[str, str]:
-        """在写事务之外计算 sha256。路径没变就沿用上次的哈希，避免每次同步都重读所有 PDF。"""
+        """在写事务之外计算 sha256。路径没变就沿用上次的哈希，避免每次同步都重读 PDF。"""
+        pdfs = {key: path for r in resolved for key, path in r.pdfs}
         with self._sessions() as s:
             known = {
-                r.zotero_key: (r.path, r.sha256)
-                for r in s.scalars(
-                    select(AttachmentRow).where(AttachmentRow.zotero_key.is_not(None))
+                key: (path, digest)
+                for keys in _batches(list(pdfs))
+                for key, path, digest in s.execute(
+                    select(
+                        AttachmentRow.zotero_key, AttachmentRow.path, AttachmentRow.sha256
+                    ).where(AttachmentRow.zotero_key.in_(keys))
                 )
             }
         hashes = {}
-        for r in resolved:
-            for att_key, path in r.pdfs:
-                old_path, old_sha = known.get(att_key, (None, None))
-                hashes[att_key] = (
-                    old_sha if old_sha and old_path == str(path) else sha256_file(path)
-                )
+        for key, path in pdfs.items():
+            old_path, old_sha = known.get(key, (None, None))
+            hashes[key] = old_sha if old_sha and old_path == str(path) else sha256_file(path)
         return hashes
 
-    def _upsert_attachment(
-        self, s: Session, item_id: str, att_key: str, path: Path, sha256: str
-    ) -> str:
-        row = s.scalar(select(AttachmentRow).where(AttachmentRow.zotero_key == att_key))
-        if row is None:
-            row = AttachmentRow(item_id=item_id, zotero_key=att_key, path=str(path))
-            s.add(row)
-        row.sha256 = sha256
-        row.item_id = item_id
-        row.path = str(path)
-        row.content_type = "application/pdf"
-        row.doc_id = self._ensure_document(s, row.sha256)
+    @staticmethod
+    def _ensure_documents(s: Session, hashes: dict[str, str]) -> None:
+        for ids in _batches(list(hashes)):
+            existing = set(s.scalars(select(DocumentRow.doc_id).where(DocumentRow.doc_id.in_(ids))))
+            s.add_all(
+                DocumentRow(doc_id=doc_id, pdf_sha256=hashes[doc_id])
+                for doc_id in ids
+                if doc_id not in existing
+            )
         s.flush()
-        return row.doc_id
 
     @staticmethod
-    def _ensure_document(s: Session, sha256: str) -> str:
-        doc_id = doc_id_for(sha256)
-        if s.get(DocumentRow, doc_id) is None:
-            s.add(DocumentRow(doc_id=doc_id, pdf_sha256=sha256))
-            s.flush()
-        return doc_id
+    def _parse_candidates():
+        return (
+            select(AttachmentRow.doc_id, AttachmentRow.path)
+            .join(DocumentRow, DocumentRow.doc_id == AttachmentRow.doc_id)
+            .where(DocumentRow.parse_status.in_(["pending", "failed"]))
+        )
 
-    def _enqueue_parse(self, doc_ids: list[str]) -> list[str]:
-        """为有本地 PDF 且没有进行中任务的待解析文档建 parse 任务。"""
-        if not doc_ids:
+    def _insert_parse_jobs(
+        self, s: Session, candidates: Iterable[Row[tuple[str | None, str]]]
+    ) -> list[JobOut]:
+        """为有本地 PDF 且没有进行中任务的待解析文档入队。"""
+        paths = list(candidates)
+        if not paths:
             return []
-        with self._sessions() as s:
-            active = set(
-                s.scalars(
-                    select(JobRow.payload["doc_id"].as_string()).where(
-                        JobRow.kind == "parse",
-                        JobRow.status.in_([JobStatus.QUEUED, JobStatus.RUNNING]),
-                    )
+        active = set(
+            s.scalars(
+                select(JobRow.payload["doc_id"].as_string()).where(
+                    JobRow.kind == "parse",
+                    JobRow.status.in_([JobStatus.QUEUED, JobStatus.RUNNING]),
                 )
             )
-            candidates = s.execute(
-                select(AttachmentRow.doc_id, AttachmentRow.path)
-                .join(DocumentRow, DocumentRow.doc_id == AttachmentRow.doc_id)
-                .where(
-                    DocumentRow.doc_id.in_(doc_ids),
-                    DocumentRow.parse_status.in_(["pending", "failed"]),
-                )
-            ).all()
+        )
         needs = {
-            doc_id for doc_id, path in candidates if doc_id not in active and Path(path).is_file()
+            doc_id
+            for doc_id, path in paths
+            if doc_id is not None and doc_id not in active and Path(path).is_file()
         }
-        return [self._jobs.enqueue("parse", {"doc_id": d}).id for d in doc_ids if d in needs]
+        return self._jobs.insert_many(s, "parse", [{"doc_id": doc_id} for doc_id in sorted(needs)])
 
     # ------------------------------------------------------------ 手动导入
 
     def import_file(self, src: Path) -> tuple[str, bool]:
         """导入本地 PDF，返回 (item_id, 是否新建)。同一 PDF 已手动导入过时直接返回原条目。"""
-        if not src.is_file():
-            raise InvalidImportError(f"文件不存在：{src}")
-        with src.open("rb") as f:
-            if f.read(len(PDF_MAGIC)) != PDF_MAGIC:
-                raise InvalidImportError(f"不是 PDF 文件：{src.name}")
-        sha = sha256_file(src)
-        doc_id = doc_id_for(sha)
-        dest = self._paths.document_dir(doc_id) / "source.pdf"
+        result = self.import_files([src])[0]
+        if isinstance(result, InvalidImportError):
+            raise result
+        return result
 
+    def import_files(self, paths: list[Path]) -> list[tuple[str, bool] | InvalidImportError]:
+        """按输入顺序返回条目或文件错误。读取并行，元数据读取与写库分批进行。"""
+        results = []
+        with TemporaryDirectory(dir=self._paths.documents, prefix=".import-") as tmp:
+            for start in range(0, len(paths), IMPORT_WRITE_SIZE):
+                batch = paths[start : start + IMPORT_WRITE_SIZE]
+                staged = list(
+                    _import_readers.map(
+                        _stage_pdf, batch, (Path(tmp) / str(start + i) for i in range(len(batch)))
+                    )
+                )
+                results.extend(self._write_import_batch(staged))
+        return results
+
+    def _write_import_batch(
+        self, staged: list[_StagedPdf | InvalidImportError]
+    ) -> list[tuple[str, bool] | InvalidImportError]:
+        files = {doc_id_for(pdf.sha256): pdf for pdf in staged if isinstance(pdf, _StagedPdf)}
+        if not files:
+            return [error for error in staged if isinstance(error, InvalidImportError)]
+
+        stmt = (
+            select(AttachmentRow.doc_id, ItemRow)
+            .join(ItemRow, ItemRow.id == AttachmentRow.item_id)
+            .where(AttachmentRow.doc_id.in_(files), ItemRow.zotero_key.is_(None))
+            .order_by(AttachmentRow.id.desc())
+        )
+        # PDF 元数据读取在写事务外，避免等 PyMuPDF 时持有数据库写锁。
+        with self._sessions() as s:
+            existing_ids = {doc_id for doc_id, _ in s.execute(stmt)}
+        titles = {
+            doc_id: _pdf_title(pdf.copy)
+            for doc_id, pdf in files.items()
+            if doc_id not in existing_ids
+        }
+
+        results = []
         with self._sessions.begin() as s:
-            existing = s.scalar(
-                select(AttachmentRow)
-                .join(ItemRow, AttachmentRow.item_id == ItemRow.id)
-                .where(AttachmentRow.doc_id == doc_id, ItemRow.zotero_key.is_(None))
-            )
-            if existing is not None:
-                # 之前移除（归档）过的同一 PDF：恢复原条目，连同译文、批注一起回来
-                row = s.get(ItemRow, existing.item_id)
-                if row.status != "active":
-                    row.status = "active"
-                    return row.id, True
-                return existing.item_id, False
+            # 在查重之前取得写锁，让并发请求能看到先提交的条目和任务。
+            s.execute(text("BEGIN IMMEDIATE"))
+            existing = {doc_id: item for doc_id, item in s.execute(stmt)}
+            new_attachments = []
+            affected = {}
+            for pdf in staged:
+                if isinstance(pdf, InvalidImportError):
+                    results.append(pdf)
+                    continue
+                doc_id = doc_id_for(pdf.sha256)
+                dest = self._paths.document_dir(doc_id) / "source.pdf"
+                try:
+                    if not dest.is_file():
+                        dest.parent.mkdir(parents=True, exist_ok=True)
+                        pdf.copy.replace(dest)
+                    else:
+                        pdf.copy.unlink()
+                except OSError as exc:
+                    results.append(InvalidImportError(f"无法保存 {pdf.source.name}：{exc}"))
+                    continue
 
-            if not dest.exists():
-                dest.parent.mkdir(parents=True, exist_ok=True)
-                tmp = dest.with_suffix(".tmp")
-                shutil.copyfile(src, tmp)
-                tmp.replace(dest)
-            self._ensure_document(s, sha)
-            pdf_title = _pdf_title(dest)
-            item = ItemRow(
-                item_type="document",
-                title=pdf_title or src.stem,
-                # title_source = filename 的标题会在解析后用 IR 识别出的标题替换
-                extra={
-                    "imported_from": str(src),
-                    "title_source": "pdf_meta" if pdf_title else "filename",
-                },
-            )
-            s.add(item)
-            s.flush()
-            s.add(AttachmentRow(item_id=item.id, path=str(dest), sha256=sha, doc_id=doc_id))
-            item_id = item.id
-        self._enqueue_parse([doc_id])
-        return item_id, True
+                item = existing.get(doc_id)
+                if item is None:
+                    title = titles.get(doc_id)
+                    item = ItemRow(
+                        id=new_ulid(),
+                        item_type="document",
+                        title=title or pdf.source.stem,
+                        extra={
+                            "imported_from": str(pdf.source),
+                            "title_source": "pdf_meta" if title else "filename",
+                        },
+                        status="active",
+                    )
+                    s.add(item)
+                    existing[doc_id] = item
+                    new_attachments.append(
+                        AttachmentRow(
+                            item_id=item.id, path=str(dest), sha256=pdf.sha256, doc_id=doc_id
+                        )
+                    )
+                    results.append((item.id, True))
+                else:
+                    results.append((item.id, item.status != "active"))
+                    item.status = "active"
+                affected[doc_id] = pdf.sha256
+
+            self._ensure_documents(s, affected)
+            s.add_all(new_attachments)
+            candidates = self._parse_candidates().where(AttachmentRow.doc_id.in_(affected))
+            jobs = self._insert_parse_jobs(s, s.execute(candidates))
+        self._jobs.publish_enqueued(jobs)
+        return results
 
     def archive_item(self, item_id: str) -> bool:
         """从文献库移除条目：标记 archived，不删除文件与解析结果。
@@ -634,20 +771,32 @@ class LibraryService:
         return ItemPage(items=items, total=total)
 
     def get_item(self, item_id: str) -> ItemDetail | None:
+        return self.get_items([item_id]).get(item_id)
+
+    def get_items(self, item_ids: list[str]) -> dict[str, ItemDetail]:
+        if not item_ids:
+            return {}
         with self._sessions() as s:
-            row = s.get(ItemRow, item_id)
-            if row is None:
-                return None
-            tags = s.scalars(select(ItemTagRow.tag).where(ItemTagRow.item_id == item_id)).all()
-            cols = s.scalars(
-                select(ItemCollectionRow.collection_id).where(ItemCollectionRow.item_id == item_id)
-            ).all()
-            out = _item_out(ItemDetail, row, self._doc_refs(s, [item_id]).get(item_id, []))
-            out.abstract = row.abstract
-            out.tags = sorted(tags)
-            out.collection_ids = list(cols)
-            out.extra = row.extra
-            return out
+            docs = self._doc_refs(s, item_ids)
+            items = {}
+            for row in s.scalars(select(ItemRow).where(ItemRow.id.in_(item_ids))):
+                detail = _item_out(ItemDetail, row, docs.get(row.id, []))
+                detail.abstract = row.abstract
+                detail.extra = row.extra
+                items[row.id] = detail
+            for id_, tag in s.execute(
+                select(ItemTagRow.item_id, ItemTagRow.tag)
+                .where(ItemTagRow.item_id.in_(items))
+                .order_by(ItemTagRow.tag)
+            ):
+                items[id_].tags.append(tag)
+            for id_, col in s.execute(
+                select(ItemCollectionRow.item_id, ItemCollectionRow.collection_id).where(
+                    ItemCollectionRow.item_id.in_(items)
+                )
+            ):
+                items[id_].collection_ids.append(col)
+            return items
 
     @staticmethod
     def _doc_refs(s: Session, item_ids: list[str]) -> dict[str, list[DocRef]]:
@@ -724,7 +873,7 @@ def _pdf_title(path: Path) -> str | None:
     try:
         import pymupdf
 
-        with pymupdf.open(path) as doc:
+        with PYMUPDF_LOCK, pymupdf.open(path) as doc:
             title = (doc.metadata or {}).get("title", "").strip()
     except Exception:  # 读不到标题（坏文件、PyMuPDF 加载失败）不影响导入，用文件名
         log.warning("cannot read PDF title from %s", path, exc_info=True)

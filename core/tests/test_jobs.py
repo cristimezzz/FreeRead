@@ -32,6 +32,7 @@ async def test_job_runs_and_reports_progress(ctx, worker):
         seen.append(job_ctx.job.payload)
         await job_ctx.report(0.5, "half")
         assert ctx.jobs.get(job_ctx.job.id).message == "half"
+        job_ctx.completion_message = "finished"
 
     worker.register("demo", handler)
     await worker.start()
@@ -39,6 +40,7 @@ async def test_job_runs_and_reports_progress(ctx, worker):
     done = await wait_status(ctx, job.id, JobStatus.DONE)
     assert seen == [{"x": 1}]
     assert done.progress == 1.0 and done.attempts == 1 and done.finished_at
+    assert done.message == "finished"
 
 
 async def test_dependency_chain_runs_in_order(ctx, worker):

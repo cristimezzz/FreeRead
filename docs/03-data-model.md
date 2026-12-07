@@ -1,6 +1,6 @@
 # 数据模型
 
-- 版本：0.3
+- 版本：0.4
 - 更新日期：2026-11-26
 - 决策依据：[ADR-0002](adr/0002-local-first-sqlite.md)
 - 实现：SQLAlchemy 2.x 模型 + Alembic 迁移（`core/freeread/infra/db/`）
@@ -114,13 +114,21 @@ settings       sync_state
 
 索引：`ix_blocks_doc_id_ord`、`ix_blocks_content_hash`。重新解析时整篇替换（与写 ir.json 在同一事务）。FTS5 `blocks_fts`：见下。
 
-### blocks_fts（FTS5 虚拟表）
+### blocks_fts_source 和 blocks_fts（FTS5 虚拟表）
+
+迁移 `0013_fts_external_content` 保留原索引的行号与内容，添加以下内容表和索引。[ADR-0014](adr/0014-batched-library-ingest.md)
+
 ```sql
+CREATE TABLE blocks_fts_source (
+  rowid INTEGER PRIMARY KEY, text TEXT, doc_id TEXT, block_id TEXT
+);
+CREATE INDEX ix_blocks_fts_source_doc_id ON blocks_fts_source(doc_id);
 CREATE VIRTUAL TABLE blocks_fts USING fts5(
-  text, doc_id UNINDEXED, block_id UNINDEXED, tokenize='trigram'
+  text, doc_id UNINDEXED, block_id UNINDEXED, tokenize='trigram',
+  content='blocks_fts_source', content_rowid='rowid'
 );
 ```
-每个可检索块（可翻译类型 + 表格）一行，`text` 是展开占位符后的纯文本（行内公式换成 LaTeX，表格取单元格文本）。trigram 分词对中文不需要分词，少于 3 个字符的查询词退回 `LIKE`。独立存内容，不用 external content：`blocks` 是复合主键，隐式 rowid 在 VACUUM 后可能变。与 `blocks` 在同一事务里替换（`ParseService._store`）。
+每个可检索块（可翻译类型 + 表格）一行，`text` 是展开占位符后的纯文本（行内公式换成 LaTeX，表格取单元格文本）。trigram 分词对中文不需要分词，少于 3 个字符的查询词在内容表上使用 `LIKE`。内容表使用显式行号与 FTS5 关联。解析时按 `doc_id` 删除旧内容并插入新内容，触发器同步维护 FTS5，与 `blocks` 在同一事务里提交（`ParseService._store`）。
 
 ### embedding_chunks
 | 列 | 类型 | 说明 |
@@ -334,6 +342,6 @@ M2 实现了单篇线性对话（迁移 `0004_qa`）。M3 改为问答树（迁�
 
 ## 9. 迁移策略
 
-- 所有结构变更通过 Alembic 迁移（`infra/db/migrations/versions/`，当前 head 为 `0010`）；应用启动时自动升级，已有数据时升级前备份为 `freeread.db.bak-<旧版本>`。打包版的迁移脚本随 sidecar 一起分发（`scripts/build_sidecar.ps1` / `scripts/build_sidecar.sh`）。
+- 所有结构变更通过 Alembic 迁移（`infra/db/migrations/versions/`，当前 head 为 `0013`）；应用启动时自动升级，已有数据时升级前备份为 `freeread.db.bak-<旧版本>`。打包版的迁移脚本随 sidecar 一起分发（`scripts/build_sidecar.ps1` / `scripts/build_sidecar.sh`）。
 - 更换嵌入来源 / 模型时清空向量索引和 embedding_chunks，所有文档 `embed_status` 置回 `pending` 并重新排队（`EmbedService.enqueue_missing`，启动和保存设置时调用）。
 - IR 主版本升级见 [02-document-ir.md §9](02-document-ir.md)。

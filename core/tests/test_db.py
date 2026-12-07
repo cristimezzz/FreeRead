@@ -4,12 +4,14 @@ import time
 from alembic.autogenerate import compare_metadata
 from alembic.runtime.migration import MigrationContext
 from sqlalchemy import inspect, text
+from sqlalchemy.orm import Session
 
 from freeread.config import DataPaths
 from freeread.infra.db import migrate
 from freeread.infra.db.base import Base, include_name, new_ulid, utcnow
 from freeread.infra.db.engine import make_engine
 from freeread.infra.db.models import SettingRow
+from freeread.infra.search import fts
 
 
 def test_data_dir_layout(tmp_path):
@@ -116,3 +118,49 @@ def test_qa_tree_migration_chains_linear_sessions(tmp_path):
     with engine.connect() as conn:
         rows = dict(conn.execute(text("SELECT id, parent_id FROM qa_nodes")).all())
     assert rows == {"n1": None, "n2": "n1", "n3": "n2", "m1": None}
+
+
+def test_fts_external_content_round_trip(tmp_path):
+    db = tmp_path / "freeread.db"
+    engine = make_engine(db)
+    cfg = migrate.alembic_config(engine)
+    migrate.command.upgrade(cfg, "0012")
+    legacy = [(12, "search target 中文", "doc_a", "b0"), (17, "search other", "doc_b", "b0")]
+    sql = "SELECT rowid, text, doc_id, block_id FROM blocks_fts ORDER BY rowid"
+    with engine.begin() as conn:
+        conn.exec_driver_sql(
+            "INSERT INTO blocks_fts(rowid, text, doc_id, block_id) VALUES (?, ?, ?, ?)", legacy
+        )
+        ranking = conn.exec_driver_sql(
+            "SELECT rowid, bm25(blocks_fts) FROM blocks_fts WHERE blocks_fts MATCH 'search' ORDER BY 2"
+        ).all()
+
+    migrate.upgrade(engine, db)
+    with Session(engine) as s:
+        assert s.execute(text(sql)).all() == legacy
+        assert (
+            s.execute(
+                text(
+                    "SELECT rowid, bm25(blocks_fts) FROM blocks_fts WHERE blocks_fts MATCH 'search' ORDER BY 2"
+                )
+            ).all()
+            == ranking
+        )
+        assert [hit.block_id for hit in fts.search(s, "中文", "doc_a")] == ["b0"]
+        plan = s.execute(
+            text("EXPLAIN QUERY PLAN DELETE FROM blocks_fts_source WHERE doc_id = 'doc_a'")
+        ).all()
+        assert any("ix_blocks_fts_source_doc_id" in row[-1] for row in plan)
+        fts.delete_doc(s, "doc_a")
+        assert [hit.doc_id for hit in fts.search(s, "search")] == ["doc_b"]
+        s.rollback()
+
+    migrate.command.downgrade(cfg, "0012")
+    with engine.connect() as conn:
+        assert conn.exec_driver_sql(sql).all() == legacy
+        assert (
+            conn.exec_driver_sql(
+                "SELECT rowid, bm25(blocks_fts) FROM blocks_fts WHERE blocks_fts MATCH 'search' ORDER BY 2"
+            ).all()
+            == ranking
+        )

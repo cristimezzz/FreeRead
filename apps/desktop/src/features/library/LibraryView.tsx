@@ -167,13 +167,41 @@ export function LibraryView() {
       const p = window.prompt("PDF 文件的本地绝对路径（浏览器开发模式）");
       paths = p ? [p] : [];
     }
-    for (const path of paths) {
+    if (paths.length === 1) {
       try {
-        const r = unwrap(await api().POST("/library/import-file", { body: { path } }));
+        const r = unwrap(await api().POST("/library/import-file", { body: { path: paths[0] } }));
         toast(r.created ? `已导入：${r.item.title}` : `已在文献库中：${r.item.title}`);
       } catch (e) {
         toast(`导入失败：${e}`);
       }
+    } else if (paths.length > 1) {
+      let imported = 0;
+      let existing = 0;
+      let failed = 0;
+      let firstError: string | undefined;
+      for (let start = 0; start < paths.length; start += 100) {
+        const batch = paths.slice(start, start + 100);
+        try {
+          const results = unwrap(await api().POST("/library/import-files", {
+            body: { paths: batch },
+          }));
+          for (const r of results) {
+            if ("error" in r) {
+              failed += 1;
+              firstError ??= r.error;
+            } else if (r.created) {
+              imported += 1;
+            } else {
+              existing += 1;
+            }
+          }
+        } catch (e) {
+          failed += batch.length;
+          firstError ??= String(e);
+        }
+      }
+      const summary = `已导入 ${imported} 篇，已在文献库中 ${existing} 篇`;
+      toast(failed ? `${summary}，失败 ${failed} 篇（${firstError}）` : summary);
     }
     if (paths.length) bumpLibrary();
   };

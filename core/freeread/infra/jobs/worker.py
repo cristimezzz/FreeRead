@@ -25,6 +25,7 @@ class JobContext:
     job: JobOut
     queue: JobQueue
     partition: str | None = None
+    completion_message: str | None = None
 
     async def report(self, progress: float, message: str | None = None) -> None:
         await asyncio.to_thread(self.queue.report, self.job.id, progress, message)
@@ -128,8 +129,11 @@ class JobWorker:
                     await self._wake.wait()
 
     async def _fill(self) -> None:
+        queued = await asyncio.to_thread(self.queue.queued_kinds)
         regular = {
-            kind: spec.concurrency for kind, spec in self._specs.items() if spec.partitions is None
+            kind: spec.concurrency
+            for kind in queued
+            if (spec := self._specs.get(kind)) is not None and spec.partitions is None
         }
         for _ in range(self._max):
             counts = Counter(
@@ -143,7 +147,7 @@ class JobWorker:
 
         # 独立的并发额度允许 API 满载时继续调度其余后台任务。
         for kind, spec in self._specs.items():
-            if spec.partitions is None:
+            if spec.partitions is None or kind not in queued:
                 continue
             for partition, (limit, where) in (await asyncio.to_thread(spec.partitions)).items():
                 active = sum((k, p) == (kind, partition) for k, p, _ in self._running.values())
@@ -171,8 +175,9 @@ class JobWorker:
 
     async def _execute(self, job: JobOut, partition: str | None) -> None:
         spec = self._specs[job.kind]
+        ctx = JobContext(job, self.queue, partition)
         try:
-            await spec.handler(JobContext(job, self.queue, partition))
+            await spec.handler(ctx)
         except asyncio.CancelledError:
             if job.id in self._user_cancelled:
                 await asyncio.to_thread(self.queue.finish, job.id, JobStatus.CANCELLED)
@@ -185,9 +190,13 @@ class JobWorker:
             status = JobStatus.QUEUED if job.attempts < spec.max_attempts else JobStatus.FAILED
             await asyncio.to_thread(self.queue.finish, job.id, status, error)
         else:
-            current = await asyncio.to_thread(self.queue.get, job.id)
-            if current is not None and current.status == JobStatus.RUNNING:
-                await asyncio.to_thread(self.queue.finish, job.id, JobStatus.DONE)
+            await asyncio.to_thread(
+                self.queue.finish,
+                job.id,
+                JobStatus.DONE,
+                message=ctx.completion_message,
+                only_running=True,
+            )
         finally:
             self._running.pop(job.id, None)
             self._user_cancelled.discard(job.id)

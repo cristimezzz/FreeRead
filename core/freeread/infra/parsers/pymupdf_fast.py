@@ -11,21 +11,28 @@ import asyncio
 import json
 import re
 import statistics
+from collections import Counter
+from functools import cache
 from importlib.metadata import version as pkg_version
 from pathlib import Path
+from threading import Lock
 
 from freeread.domain.ir.models import BlockType
 from freeread.infra.parsers.base import ParserCaps, ProgressCb, RawLayout
 from freeread.infra.parsers.normalize_common import CAPTION_LABEL_RE, RawBlock, build_document
 
 MARGIN_RATIO = 0.06
+# MuPDF 只允许一个线程访问进程内的解析器。
+PYMUPDF_LOCK = Lock()
+_FONT_BOLD = re.compile(r"bold|black|heavy", re.IGNORECASE)
+_package_version = cache(pkg_version)
 
 
 class PyMuPDFFastParser:
     name = "pymupdf"
 
     def __init__(self) -> None:
-        self.version = pkg_version("pymupdf")
+        self.version = _package_version("pymupdf")
 
     def capabilities(self) -> ParserCaps:
         return ParserCaps(formulas=False, tables=False, ocr=False, needs_gpu=False)
@@ -47,38 +54,57 @@ def extract(pdf: Path) -> dict:
     """原生输出：每页的文本块（含行内字号 / 粗体统计）与图片块，坐标已是 pt、左上原点。"""
     import pymupdf
 
-    doc = pymupdf.open(pdf)
     pages = []
-    for page in doc:
-        d = page.get_text("dict", flags=pymupdf.TEXTFLAGS_TEXT)
-        blocks = []
-        for b in d["blocks"]:
-            if b.get("type") == 1:
-                blocks.append({"kind": "image", "bbox": b["bbox"]})
-                continue
-            lines, sizes, bold_chars, chars = [], [], 0, 0
-            for line in b.get("lines", []):
-                t = "".join(s["text"] for s in line["spans"])
-                lines.append(t)
-                for s in line["spans"]:
-                    n = len(s["text"].strip())
-                    chars += n
-                    sizes.extend([round(s["size"], 1)] * max(n, 0))
-                    if s["flags"] & 16 or re.search(r"bold|black|heavy", s["font"], re.IGNORECASE):
-                        bold_chars += n
-            if not chars:
-                continue
-            blocks.append(
-                {
-                    "kind": "text",
-                    "bbox": b["bbox"],
-                    "lines": lines,
-                    "size": statistics.median(sizes) if sizes else 0,
-                    "bold_ratio": bold_chars / chars,
-                }
-            )
-        pages.append({"width": page.rect.width, "height": page.rect.height, "blocks": blocks})
+    with PYMUPDF_LOCK, pymupdf.open(pdf) as doc:
+        for page in doc:
+            d = page.get_text("dict", flags=pymupdf.TEXTFLAGS_TEXT)
+            blocks = []
+            for b in d["blocks"]:
+                if b.get("type") == 1:
+                    blocks.append({"kind": "image", "bbox": b["bbox"]})
+                    continue
+                lines, bold_chars, chars = [], 0, 0
+                sizes: Counter[float] = Counter()
+                for line in b.get("lines", []):
+                    t = "".join(s["text"] for s in line["spans"])
+                    lines.append(t)
+                    for s in line["spans"]:
+                        n = len(s["text"].strip())
+                        if not n:
+                            continue
+                        chars += n
+                        sizes[round(s["size"], 1)] += n
+                        if s["flags"] & 16 or _FONT_BOLD.search(s["font"]):
+                            bold_chars += n
+                if not chars:
+                    continue
+                blocks.append(
+                    {
+                        "kind": "text",
+                        "bbox": b["bbox"],
+                        "lines": lines,
+                        "size": _median_font_size(sizes, chars),
+                        "bold_ratio": bold_chars / chars,
+                    }
+                )
+            pages.append({"width": page.rect.width, "height": page.rect.height, "blocks": blocks})
     return {"pages": pages}
+
+
+def _median_font_size(sizes: Counter[float], chars: int) -> float:
+    # 按字符加权，计算排序后居中的字号，保留偶数个字符时的两值平均。
+    lower = (chars - 1) // 2
+    upper = chars // 2
+    lower_size = 0.0
+    for size, count in sorted(sizes.items()):
+        if lower >= 0:
+            lower -= count
+            if lower < 0:
+                lower_size = size
+        upper -= count
+        if upper < 0:
+            return (lower_size + size) / 2
+    raise ValueError("no characters in font size distribution")
 
 
 def _inside(a, b, tol: float = 2.0) -> bool:
@@ -101,8 +127,10 @@ def _join_lines(lines: list[str]) -> str:
 def _order_page(blocks: list[dict], width: float) -> list[dict]:
     """按"通栏带 → 左栏 → 右栏"的顺序排列。"""
     mid = width / 2
-    full = [b for b in blocks if (b["bbox"][2] - b["bbox"][0]) >= width * 0.55]
-    narrow = [b for b in blocks if b not in full]
+    full, narrow = [], []
+    for block in blocks:
+        x0, _, x1, _ = block["bbox"]
+        (full if x1 - x0 >= width * 0.55 else narrow).append(block)
     if not narrow:
         return sorted(blocks, key=lambda b: (b["bbox"][1], b["bbox"][0]))
     full.sort(key=lambda b: b["bbox"][1])

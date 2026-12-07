@@ -1,6 +1,9 @@
-import { describe, expect, it } from "vitest";
-import type { Job } from "../app/store";
+import { describe, expect, it, vi } from "vitest";
+import { streamSse } from "../api/sse";
+import { startEventStream, useApp, type Job } from "../app/store";
 import { jobRows } from "../features/jobs/jobList";
+
+vi.mock("../api/sse", () => ({ streamSse: vi.fn() }));
 
 const job = (p: Partial<Job> & Pick<Job, "id">): Job => ({
   kind: "parse",
@@ -16,6 +19,38 @@ const job = (p: Partial<Job> & Pick<Job, "id">): Job => ({
   started_at: null,
   finished_at: null,
   ...p,
+});
+
+it("coalesces library refreshes without delaying per-document updates", () => {
+  vi.useFakeTimers();
+  useApp.setState({ libraryVersion: 0, documentVersion: {} });
+  const stream = vi.mocked(streamSse);
+  stream.mockImplementation(
+    async (_path, init) => new Promise<void>((resolve) => {
+      init.signal?.addEventListener("abort", () => resolve(), { once: true });
+    }),
+  );
+  const stop = startEventStream();
+  try {
+    const emit = stream.mock.calls[0][2];
+    for (let i = 0; i < 100; i++) {
+      emit({ event: "document", data: { doc_id: `doc-${i}` } });
+    }
+    expect(Object.keys(useApp.getState().documentVersion)).toHaveLength(100);
+    expect(useApp.getState().libraryVersion).toBe(0);
+    vi.advanceTimersByTime(100);
+    expect(useApp.getState().libraryVersion).toBe(1);
+
+    emit({ event: "document", data: { doc_id: "doc-0" } });
+    expect(useApp.getState().documentVersion["doc-0"]).toBe(2);
+    stop();
+    vi.advanceTimersByTime(100);
+    expect(useApp.getState().libraryVersion).toBe(1);
+  } finally {
+    stop();
+    vi.useRealTimers();
+    stream.mockReset();
+  }
 });
 
 describe("jobRows", () => {

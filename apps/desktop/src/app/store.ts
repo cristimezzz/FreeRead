@@ -19,7 +19,7 @@ interface AppState {
   view: View;
   settings: Settings | null;
   jobs: Record<string, Job>;
-  /** document 事件计数：文献库 / 阅读器据此刷新 */
+  /** document 事件计数：阅读器据此刷新当前文档 */
   documentVersion: Record<string, number>;
   libraryVersion: number;
   snackbar: string | null;
@@ -92,6 +92,7 @@ export const activeJobs = (jobs: Record<string, Job>) =>
 /** 订阅任务与文档状态推送；断开后重连。返回停止函数。 */
 export function startEventStream(): () => void {
   const controller = new AbortController();
+  let libraryRefresh: ReturnType<typeof setTimeout> | undefined;
   const refreshJobs = async () => {
     // 最近 200 个之外再单独拉全部进行中 / 排队的，批量解析时排队任务可能远超 200
     const [recent, active] = await Promise.all([
@@ -125,8 +126,12 @@ export function startEventStream(): () => void {
                 ...s.documentVersion,
                 [doc.doc_id]: (s.documentVersion[doc.doc_id] ?? 0) + 1,
               },
-              libraryVersion: s.libraryVersion + 1,
             }));
+            // 逐篇通知阅读器，合并文献库列表的刷新请求。
+            libraryRefresh ??= setTimeout(() => {
+              libraryRefresh = undefined;
+              useApp.getState().bumpLibrary();
+            }, 100);
           }
         });
       } catch {
@@ -136,5 +141,8 @@ export function startEventStream(): () => void {
     }
   };
   void run();
-  return () => controller.abort();
+  return () => {
+    controller.abort();
+    clearTimeout(libraryRefresh);
+  };
 }
