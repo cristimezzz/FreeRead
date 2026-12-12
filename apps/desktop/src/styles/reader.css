@@ -250,6 +250,10 @@ body.resizing .reader-pane {
   overflow-wrap: anywhere;
 }
 
+.reflow > [data-section] {
+  display: flow-root;
+}
+
 .rf-block {
   position: relative;
   margin: 0 -14px;
@@ -257,9 +261,6 @@ body.resizing .reader-pane {
   border-radius: 10px;
   cursor: pointer;
   scroll-margin: 96px;
-  /* 屏幕外的块不参与布局和绘制，长文档打开时不必一次排版整篇 */
-  content-visibility: auto;
-  contain-intrinsic-size: auto 5rem;
 }
 
 .rf-block:hover {

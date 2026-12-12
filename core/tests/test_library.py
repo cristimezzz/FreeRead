@@ -34,6 +34,28 @@ def write_pdf(path: Path, body: str, title: str | None = None) -> Path:
     return path
 
 
+def test_library_trigram_is_only_a_candidate_filter(ctx):
+    with ctx.sessions.begin() as session:
+        session.add_all(
+            [
+                ItemRow(
+                    id="one",
+                    title='中文论文 50%_"\\abc',
+                    authors=[{"name": "李明华"}],
+                    item_type="article",
+                ),
+                ItemRow(id="two", title="中文 50xyz", item_type="article"),
+            ]
+        )
+    for term in ["文论", "中文论", "李明华", "李明", '50%_"', '"\\a', "ABC"]:
+        assert [item.id for item in ctx.library.list_items(q=term).items] == ["one"]
+    assert ctx.library.list_items(q="中文").total == 2
+    assert ctx.library.list_items(q="50%a").total == 0
+    assert ctx.library.archive_item("one")
+    assert ctx.library.list_items(q="李明华").total == 0
+    assert ctx.library.list_items(q="李明华", status="archived").total == 1
+
+
 class FakeConnector:
     def __init__(self, collections, items, files, version=42):
         self.collections, self.items, self.files = collections, items, files

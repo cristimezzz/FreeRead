@@ -4,6 +4,7 @@ import { create } from "zustand";
 import { api, unwrap, type Schemas } from "../api/client";
 import { streamSse } from "../api/sse";
 import { applyTheme } from "./theme";
+import { invalidateReader } from "../features/reader/readerCache";
 
 export type Settings = Schemas["AppSettings"];
 export type Job = Schemas["JobOut"];
@@ -21,6 +22,7 @@ interface AppState {
   jobs: Record<string, Job>;
   /** document 事件计数：阅读器据此刷新当前文档 */
   documentVersion: Record<string, number>;
+  connectionVersion: number;
   libraryVersion: number;
   snackbar: string | null;
   /** 常驻 snackbar 不自动消失，也不被普通提示覆盖（例如 Core Service 已退出）。 */
@@ -49,6 +51,7 @@ export const useApp = create<AppState>((set, get) => ({
   settings: null,
   jobs: {},
   documentVersion: {},
+  connectionVersion: 0,
   libraryVersion: 0,
   snackbar: null,
   snackbarSticky: false,
@@ -93,6 +96,7 @@ export const activeJobs = (jobs: Record<string, Job>) =>
 export function startEventStream(): () => void {
   const controller = new AbortController();
   let libraryRefresh: ReturnType<typeof setTimeout> | undefined;
+  let connected = false;
   const refreshJobs = async () => {
     // 最近 200 个之外再单独拉全部进行中 / 排队的，批量解析时排队任务可能远超 200
     const [recent, active] = await Promise.all([
@@ -108,10 +112,20 @@ export function startEventStream(): () => void {
       try {
         await streamSse("/jobs/stream", { signal: controller.signal }, (e) => {
           if (e.event === "ready" || e.event === "resync") {
+            if (connected || e.event === "resync") {
+              invalidateReader();
+              useApp.setState((state) => ({
+                connectionVersion: state.connectionVersion + 1,
+                libraryVersion: state.libraryVersion + 1,
+              }));
+            }
+            connected = true;
             void refreshJobs();
           } else if (e.event === "job") {
             const job = e.data as Job;
             const prev = useApp.getState().jobs[job.id];
+            if ((job.kind === "parse" || job.kind === "parse_hq") && job.status === "done" &&
+                typeof job.payload.doc_id === "string") invalidateReader(job.payload.doc_id);
             useApp.setState((s) => ({ jobs: { ...s.jobs, [job.id]: job } }));
             if (job.kind === "sync" && job.status === "done" && prev?.status !== "done") {
               useApp.getState().bumpLibrary();

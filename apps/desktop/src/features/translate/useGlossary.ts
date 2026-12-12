@@ -14,14 +14,13 @@ export function useGlossary(docId: string | null, lang: string, enabled: boolean
   const [loaded, setLoaded] = useState(false);
   const [consent, setConsent] = useState<{ providerId: string; message: string } | null>(null);
   const toast = useApp((s) => s.toast);
-  const jobs = useApp((s) => s.jobs);
 
   // 本文档最近的抽取任务
-  const job = docId
-    ? Object.values(jobs)
+  const job = useApp((state) => docId
+    ? Object.values(state.jobs)
         .filter((j) => j.kind === "glossary_extract" && j.payload.doc_id === docId && j.payload.lang === lang)
         .sort((a, b) => (a.created_at < b.created_at ? 1 : -1))[0]
-    : undefined;
+    : undefined);
   const extracting = job?.status === "queued" || job?.status === "running";
   const jobKey = job ? `${job.id}:${job.status}` : "";
 

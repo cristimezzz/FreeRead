@@ -6,10 +6,11 @@
 
 import * as pdfjs from "pdfjs-dist";
 import workerUrl from "pdfjs-dist/build/pdf.worker.min.mjs?url";
-import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import { memo, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { coreInfo } from "../../api/client";
 import { pulse } from "../../components/motion";
-import type { Anchor } from "../../api/ir";
+import type { Anchor, PageInfo } from "../../api/ir";
+import type { ReaderEntry } from "./readerCache";
 
 pdfjs.GlobalWorkerOptions.workerSrc = workerUrl;
 
@@ -31,7 +32,8 @@ export interface PdfMark {
 const NO_MARKS: PdfMark[] = [];
 
 interface Props {
-  docId: string;
+  entry: ReaderEntry;
+  pages?: PageInfo[];
   highlight: Anchor | null;
   marks?: PdfMark[];
   /** 每次值变化时滚动到 highlight（定位来自重排视图时） */
@@ -46,50 +48,84 @@ interface PageSize {
   height: number;
 }
 
-export function PdfView({ docId, highlight, marks, scrollKey, onPoint, onError, style }: Props) {
+export function PdfView({ entry, pages, highlight, marks, scrollKey, onPoint, onError, style }: Props) {
   const container = useRef<HTMLDivElement>(null);
   const [pdf, setPdf] = useState<pdfjs.PDFDocumentProxy | null>(null);
-  const [sizes, setSizes] = useState<PageSize[]>([]);
+  const [sizes, setSizes] = useState<PageSize[]>(entry.sizes);
   const [width, setWidth] = useState(0);
 
   useEffect(() => {
     const { baseUrl, token } = coreInfo();
-    const task = pdfjs.getDocument({
-      url: `${baseUrl}/documents/${docId}/pdf`,
+    const task = entry.pdf ??= pdfjs.getDocument({
+      url: `${baseUrl}/documents/${entry.id}/pdf`,
       httpHeaders: { "X-FreeRead-Token": token },
     });
     let cancelled = false;
-    task.promise.then(
-      async (doc) => {
-        // 并行取：逐页 await 要和 worker 往返 numPages 次，长文档首屏会等很久
-        const list: PageSize[] = await Promise.all(
-          Array.from({ length: doc.numPages }, (_, i) =>
-            doc.getPage(i + 1).then((p) => {
-              const vp = p.getViewport({ scale: 1 });
-              return { width: vp.width, height: vp.height };
-            }),
-          ),
-        );
+    task.promise.then((doc) => {
+      if (cancelled) return;
+      setPdf(doc);
+      void doc.getDownloadInfo().then(({ length }) => entry.updatePdfSize(length)).catch(() => {});
+    }).catch((err) => {
+      if (entry.pdf === task) {
+        entry.pdf = undefined;
+        void task.destroy().catch(() => {});
+      }
+      if (!cancelled) onError(`无法打开 PDF：${err}`);
+    });
+    return () => { cancelled = true; };
+  }, [entry, onError]);
+
+  useEffect(() => {
+    if (!pdf || entry.sizes.length === pdf.numPages) return;
+    let cancelled = false;
+    let timer: number;
+    const measure = async (index: number) => {
+      const page = await pdf.getPage(index + 1);
+      const { width, height } = page.getViewport({ scale: 1 });
+      return { width, height };
+    };
+    const prepare = async () => {
+      const first = pages?.[0] ?? await measure(0);
+      if (cancelled) return;
+      const list = Array.from({ length: pdf.numPages }, (_, index) => pages?.[index] ?? first);
+      setSizes(list.slice());
+      let next = 0;
+      const batch = async () => {
+        const start = next;
+        next = Math.min(next + 8, list.length);
+        const measured = await Promise.allSettled(Array.from({ length: next - start }, (_, index) => measure(start + index)));
         if (cancelled) return;
-        setSizes(list);
-        setPdf(doc);
-      },
-      (err) => !cancelled && onError(`无法打开 PDF：${err}`),
-    );
+        let changed = false;
+        measured.forEach((result, offset) => {
+          if (result.status === "rejected") return;
+          const old = list[start + offset];
+          if (old.width !== result.value.width || old.height !== result.value.height) {
+            list[start + offset] = result.value;
+            changed = true;
+          }
+        });
+        if (changed) setSizes(list.slice());
+        if (next < list.length) timer = window.setTimeout(batch, 16);
+        else entry.sizes = list;
+      };
+      timer = window.setTimeout(batch, 100);
+    };
+    void prepare().catch((err) => { if (!cancelled) onError(`无法读取 PDF 页面：${err}`); });
     return () => {
       cancelled = true;
-      void task.destroy();
+      clearTimeout(timer);
     };
-  }, [docId, onError]);
+  }, [entry, pdf, pages, onError]);
 
   const maxPageWidth = Math.max(1, ...sizes.map((s) => s.width));
   const maxRef = useRef(maxPageWidth);
   maxRef.current = maxPageWidth;
   const scale = width ? fitScale(width, maxPageWidth) : 1;
 
-  useEffect(() => {
+  useLayoutEffect(() => {
     const el = container.current;
     if (!el) return;
+    setWidth(el.clientWidth);
     // 页面框尺寸每帧跟上（不经过 React）；重新渲染（width 状态）第一次立即、之后防抖
     let t: ReturnType<typeof setTimeout> | undefined;
     let first = true;
@@ -124,7 +160,7 @@ export function PdfView({ docId, highlight, marks, scrollKey, onPoint, onError, 
     pulse(page.querySelector(".pdf-highlight"));
     // 只在 scrollKey 变化时滚动；PDF 内点击产生的高亮不滚动
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [scrollKey]);
+  }, [scrollKey, sizes.length]);
 
   const marksByPage = useMemo(() => {
     const out = new Map<number, PdfMark[]>();
@@ -138,6 +174,7 @@ export function PdfView({ docId, highlight, marks, scrollKey, onPoint, onError, 
         sizes.map((s, i) => (
           <PdfPage
             key={i}
+            entry={entry}
             pdf={pdf}
             index={i}
             size={s}
@@ -152,6 +189,7 @@ export function PdfView({ docId, highlight, marks, scrollKey, onPoint, onError, 
 }
 
 interface PageProps {
+  entry: ReaderEntry;
   pdf: pdfjs.PDFDocumentProxy;
   index: number;
   size: PageSize;
@@ -161,10 +199,10 @@ interface PageProps {
   onPoint: (page: number, x: number, y: number) => void;
 }
 
-function PdfPage({ pdf, index, size, scale, highlight, marks, onPoint }: PageProps) {
+const PdfPage = memo(function PdfPage({ entry, pdf, index, size, scale, highlight, marks, onPoint }: PageProps) {
   const wrapper = useRef<HTMLDivElement>(null);
   const canvas = useRef<HTMLCanvasElement>(null);
-  const [visible, setVisible] = useState(false);
+  const [visible, setVisible] = useState(index === 0);
 
   useEffect(() => {
     const el = wrapper.current;
@@ -177,10 +215,22 @@ function PdfPage({ pdf, index, size, scale, highlight, marks, onPoint }: PagePro
   useEffect(() => {
     if (!visible || !canvas.current) return;
     let task: pdfjs.RenderTask | null = null;
+    let loaded: pdfjs.PDFPageProxy | undefined;
     let cancelled = false;
+    const target = canvas.current;
+    const draw = (source: HTMLCanvasElement) => {
+      target.width = source.width;
+      target.height = source.height;
+      target.getContext("2d")?.drawImage(source, 0, 0);
+    };
+    const dpr = window.devicePixelRatio || 1;
+    if (index === 0 && entry.bitmap) {
+      draw(entry.bitmap);
+      if (entry.bitmap.width === Math.floor(size.width * scale * dpr)) return;
+    }
     void pdf.getPage(index + 1).then((page) => {
       if (cancelled || !canvas.current) return;
-      const dpr = window.devicePixelRatio || 1;
+      loaded = page;
       const viewport = page.getViewport({ scale: scale * dpr });
       // 画到离屏 canvas，完成后一次性拷过去：直接改可见 canvas 的宽高会先清空它，渲染期间是白页
       const off = document.createElement("canvas");
@@ -189,29 +239,27 @@ function PdfPage({ pdf, index, size, scale, highlight, marks, onPoint }: PagePro
       task = page.render({ canvas: off, viewport });
       task.promise.then(
         () => {
-          const c = canvas.current;
-          if (cancelled || !c) return;
-          c.width = off.width;
-          c.height = off.height;
-          c.getContext("2d")?.drawImage(off, 0, 0);
-          off.width = off.height = 0;
+          if (cancelled) return;
+          draw(off);
+          if (index === 0) entry.saveBitmap(off);
+          else off.width = off.height = 0;
         },
         () => undefined, // 取消渲染会 reject
       );
-    });
+    }).catch(() => {});
     return () => {
       cancelled = true;
       task?.cancel();
+      loaded?.cleanup();
     };
-  }, [visible, pdf, index, scale]);
+  }, [visible, entry, pdf, index, scale, size.width]);
 
   // 离开预渲染范围就交还像素缓冲；回来时由上面的 effect 重新渲染
   useEffect(() => {
     if (visible || !canvas.current) return;
     canvas.current.width = 0;
     canvas.current.height = 0;
-    void pdf.getPage(index + 1).then((page) => page.cleanup());
-  }, [visible, pdf, index]);
+  }, [visible]);
 
   const click = (e: React.MouseEvent<HTMLDivElement>) => {
     // 用页面框的实际宽度换算：拖动途中 --pdf-scale 已经变了，scale（渲染用）还没跟上
@@ -250,7 +298,7 @@ function PdfPage({ pdf, index, size, scale, highlight, marks, onPoint }: PagePro
       )}
     </div>
   );
-}
+});
 
 /** PDF 点 → CSS 长度，跟随容器上的 --pdf-scale */
 function px(points: number, offset = 0) {

@@ -1,4 +1,6 @@
-import { type ReactNode, useEffect, useRef, useState } from "react";
+import { type ReactNode, useEffect, useMemo, useRef, useState } from "react";
+import { useApp } from "../../app/store";
+import { remember, useSearchInput } from "../useSearchInput";
 import { api, unwrap, type Schemas } from "../../api/client";
 import { Icon } from "../../components/icons";
 import { IconButton } from "../../components/controls";
@@ -30,41 +32,54 @@ interface Props {
 }
 
 export function SearchPanel({ docId, embedStatus, onPick, onClose }: Props) {
-  const [query, setQuery] = useState("");
+  const version = useApp((state) => state.documentVersion[docId]);
+  const settings = useApp((state) => state.settings);
+  const cache = useMemo(() => new Map<string, Response>(), [docId, version, embedStatus, settings]);
+  const { term, pending, input: bindings, submit } = useSearchInput((value) => cache.has(value));
   const [result, setResult] = useState<Response | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [active, setActive] = useState<string | null>(null);
   const input = useRef<HTMLInputElement>(null);
-  const seq = useRef(0);
+  const [merging, setMerging] = useState(false);
 
   useEffect(() => input.current?.focus(), []);
 
   useEffect(() => {
-    const q = query.trim();
-    const n = ++seq.current;
-    if (!q) {
-      setResult(null);
-      setError(null);
-      return;
-    }
-    const t = setTimeout(async () => {
+    const cached = cache.get(term);
+    setResult(pending ? null : cached ?? null);
+    setError(null);
+    setActive(null);
+    setMerging(false);
+    if (!term || pending || cached) return;
+    const controller = new AbortController();
+    const { signal } = controller;
+    const search = async (mode: "keyword" | "hybrid") =>
+      unwrap(await api().GET("/documents/{doc_id}/search", {
+        signal, params: { path: { doc_id: docId }, query: { q: term, k: 30, mode } },
+      }));
+    void (async () => {
+      let keyword: Response | undefined;
       try {
-        const r = unwrap(
-          await api().GET("/documents/{doc_id}/search", {
-            params: { path: { doc_id: docId }, query: { q, k: 30 } },
-          }),
-        );
-        if (n === seq.current) {
-          setResult(r);
-          setError(null);
+        keyword = await search("keyword");
+        if (signal.aborted) return;
+        setResult(keyword);
+        if (embedStatus === "ready" || embedStatus === "embedding") {
+          setMerging(true);
+          const hybrid = await search("hybrid");
+          if (signal.aborted) return;
+          setResult(hybrid);
+          if (hybrid.modes.includes("vector")) remember(cache, term, hybrid);
+        } else {
+          remember(cache, term, keyword);
         }
       } catch (e) {
-        if (n === seq.current) setError(String(e));
+        if (!signal.aborted && !keyword) setError(String(e));
+      } finally {
+        if (!signal.aborted) setMerging(false);
       }
-    }, 250);
-    return () => clearTimeout(t);
-    // embedStatus 变了（嵌入完成）时重新搜索，结果会带上语义命中
-  }, [query, docId, embedStatus]);
+    })();
+    return () => controller.abort();
+  }, [term, pending, docId, embedStatus, cache]);
 
   const pick = (h: Hit) => {
     setActive(h.block_id);
@@ -73,7 +88,7 @@ export function SearchPanel({ docId, embedStatus, onPick, onClose }: Props) {
 
   const semantic = result?.modes.includes("vector");
   const note =
-    result && !semantic
+    merging ? "正在检索语义相关内容…" : result && !semantic
       ? embedStatus === "embedding" || embedStatus === "pending"
         ? "语义索引还在建立，目前只按关键词匹配"
         : "语义检索未启用（可在 设置 › 检索 中开启），目前只按关键词匹配"
@@ -91,19 +106,22 @@ export function SearchPanel({ docId, embedStatus, onPick, onClose }: Props) {
           ref={input}
           type="search"
           className="pl-9"
-          value={query}
+          {...bindings}
           placeholder="搜索关键词或提一个问题"
           aria-label="搜索本文"
-          onChange={(e) => setQuery(e.target.value)}
           onKeyDown={(e) => {
+            if (e.nativeEvent.isComposing) return;
             if (e.key === "Escape") onClose();
-            if (e.key === "Enter" && result?.hits[0]) pick(result.hits[0]);
+            if (e.key === "Enter") {
+              if (!pending && result?.query === term && result.hits[0]) pick(result.hits[0]);
+              else submit();
+            }
           }}
         />
       </div>
       {note && <PanelNote>{note}</PanelNote>}
       {error && <PanelNote error>搜索失败：{error}</PanelNote>}
-      {result && !result.hits.length && <PanelNote>没有找到相关内容</PanelNote>}
+      {result && !merging && !result.hits.length && <PanelNote>没有找到相关内容</PanelNote>}
       <ol className="min-h-0 flex-1 overflow-auto px-3 pb-4">
         {result?.hits.map((h) => (
           <li key={h.block_id} className="animate-in fade-in-0">

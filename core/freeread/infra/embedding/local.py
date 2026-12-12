@@ -4,17 +4,24 @@
 推理是同步的 CPU 计算，调用方用 asyncio.to_thread；线程数取一半核，避免卡住解析和界面。
 """
 
-import os
+import hashlib
+import json
+import subprocess
 import threading
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Literal
 
 import httpx
-import numpy as np
 
 from freeread.infra.embedding.downloader import DownloadItem, Progress, download_all, is_complete
 from freeread.infra.embedding.registry import LocalModelSpec
+from freeread.infra.parsers.installer import EngineInstaller, Report
+from freeread.infra.parsers.subprocess_engine import engine_env, scripts_dir, venv_python
 
+PACKAGES = ("onnxruntime==1.32.0", "numpy==2.5.5", "tokenizers==0.23.3")
+RUNTIME = "embedding-" + hashlib.sha256(" ".join(PACKAGES).encode()).hexdigest()[:12]
+RUNTIME_BYTES = 100 << 20
 BATCH = 32
 DEFAULT_MIRROR = "https://huggingface.co"
 Kind = Literal["passage", "query"]
@@ -29,8 +36,19 @@ class LocalEmbedder:
         self.spec = spec
         self.dir = models_dir / spec.id
         self._lock = threading.Lock()
-        self._session = None
-        self._tokenizer = None
+        self._root = models_dir.parent / "engines"
+        self._python = venv_python(self._root / RUNTIME)
+        self._worker: subprocess.Popen | None = None
+        self._io = ThreadPoolExecutor(max_workers=1, thread_name_prefix="embedding-io")
+
+    def runtime_ready(self) -> bool:
+        return self._python.is_file()
+
+    async def install_runtime(self, report: Report, index_url: str = "") -> None:
+        if not self.runtime_ready():
+            await EngineInstaller(root=self._root).install_environment(
+                RUNTIME, PACKAGES, "import numpy, onnxruntime, tokenizers", report, index_url
+            )
 
     # ---------------------------------------------------------------- 下载
 
@@ -59,56 +77,67 @@ class LocalEmbedder:
 
     # ---------------------------------------------------------------- 推理
 
-    def _load(self):
+    def _request(self, request: dict):
         with self._lock:
-            if self._session is None:
+            if self._worker is None or self._worker.poll() is not None:
+                self._stop()
                 if not self.is_downloaded():
                     raise ModelNotDownloaded(f"嵌入模型 {self.spec.id} 尚未下载")
-                import onnxruntime as ort
-                from tokenizers import Tokenizer
-
-                opts = ort.SessionOptions()
-                opts.intra_op_num_threads = max(1, (os.cpu_count() or 2) // 2)
-                opts.inter_op_num_threads = 1
-                self._session = ort.InferenceSession(
-                    str(self.dir / self.spec.onnx), opts, providers=["CPUExecutionProvider"]
+                self._worker = subprocess.Popen(
+                    [
+                        str(self._python),
+                        "-I",
+                        str(scripts_dir() / "embedding_worker.py"),
+                        str(self.dir / self.spec.onnx),
+                        str(self.dir / self.spec.tokenizer),
+                        str(self.spec.max_tokens),
+                    ],
+                    stdin=subprocess.PIPE,
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.DEVNULL,
+                    env=engine_env(),
+                    encoding="utf-8",
                 )
-                tok = Tokenizer.from_file(str(self.dir / self.spec.tokenizer))
-                tok.enable_truncation(self.spec.max_tokens)
-                tok.enable_padding()
-                self._tokenizer = tok
-            return self._session, self._tokenizer
+            try:
+                return self._io.submit(self._exchange, self._worker, request).result(timeout=120)
+            except (ValueError, OSError):
+                self._stop()
+                raise RuntimeError("本地推理进程异常退出，请重试") from None
+
+    @staticmethod
+    def _exchange(worker: subprocess.Popen, request: dict):
+        assert worker.stdin and worker.stdout
+        worker.stdin.write(json.dumps(request) + "\n")
+        worker.stdin.flush()
+        return json.loads(worker.stdout.readline())
 
     def token_len(self, text: str) -> int:
-        _, tok = self._load()
-        return len(tok.encode(text, add_special_tokens=False).ids)
+        return self._request({"length": text})
 
     def embed(self, texts: list[str], kind: Kind = "passage") -> list[list[float]]:
         if not texts:
             return []
-        session, tok = self._load()
         prefix = self.spec.query_prefix if kind == "query" else self.spec.passage_prefix
-        input_names = {i.name for i in session.get_inputs()}
         # 按长度排序再分批，减少 padding
         order = sorted(range(len(texts)), key=lambda i: len(texts[i]))
         out: list[list[float] | None] = [None] * len(texts)
         for start in range(0, len(order), BATCH):
             idx = order[start : start + BATCH]
-            enc = tok.encode_batch([prefix + texts[i] for i in idx])
-            ids = np.array([e.ids for e in enc], dtype=np.int64)
-            mask = np.array([e.attention_mask for e in enc], dtype=np.int64)
-            feed = {"input_ids": ids, "attention_mask": mask}
-            if "token_type_ids" in input_names:
-                feed["token_type_ids"] = np.zeros_like(ids)
-            hidden = session.run(None, feed)[0]
-            m = mask[..., None].astype(np.float32)
-            pooled = (hidden * m).sum(axis=1) / np.clip(m.sum(axis=1), 1e-9, None)
-            pooled /= np.clip(np.linalg.norm(pooled, axis=1, keepdims=True), 1e-12, None)
-            for i, vec in zip(idx, pooled, strict=True):
-                out[i] = vec.astype(np.float32).tolist()
+            vectors = self._request({"texts": [prefix + texts[index] for index in idx]})
+            for index, vector in zip(idx, vectors, strict=True):
+                out[index] = vector
         return out  # type: ignore[return-value]
 
     def unload(self) -> None:
         with self._lock:
-            self._session = None
-            self._tokenizer = None
+            self._stop()
+
+    def close(self) -> None:
+        self.unload()
+        self._io.shutdown()
+
+    def _stop(self) -> None:
+        if self._worker:
+            with self._worker as worker:
+                worker.kill()
+            self._worker = None

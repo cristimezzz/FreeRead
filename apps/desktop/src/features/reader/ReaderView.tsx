@@ -1,5 +1,5 @@
-import { useCallback, useDeferredValue, useEffect, useMemo, useRef, useState } from "react";
-import { api, ApiError, rawFetch, unwrap } from "../../api/client";
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import { ApiError } from "../../api/client";
 import { type Anchor, type Block, type Document, PLACEHOLDER_RE } from "../../api/ir";
 import { type DocumentStatus, useApp } from "../../app/store";
 import { Shimmer } from "../../components/ai-elements/shimmer";
@@ -15,7 +15,8 @@ import { GlossaryPanel } from "../translate/GlossaryPanel";
 import { useGlossary } from "../translate/useGlossary";
 import { KgPanel } from "../kg/KgPanel";
 import { useKg } from "../kg/useKg";
-import { blockAt, buildPageIndex, primaryAnchor } from "./locate";
+import { blockAt, primaryAnchor } from "./locate";
+import { readerEntry } from "./readerCache";
 import { type PdfMark, PdfView } from "./PdfView";
 import { AnnotationsPanel } from "../annotations/AnnotationsPanel";
 import { ExportDialog } from "../annotations/ExportDialog";
@@ -95,8 +96,10 @@ function blockPreview(b: Block | undefined): string | undefined {
 const ENGINE_LABEL: Record<string, string> = { pymupdf: "快速模式", mineru: "MinerU", docling: "Docling" };
 
 export function ReaderView({ docId, title, byline }: { docId: string; itemId: string; title: string; byline?: string }) {
-  const [status, setStatus] = useState<DocumentStatus | null>(null);
-  const [doc, setDoc] = useState<Document | null>(null);
+  const [entry] = useState(() => readerEntry(docId));
+  useLayoutEffect(() => entry.attach(), [entry]);
+  const [status, setStatus] = useState<DocumentStatus | null>(entry.status);
+  const [doc, setDoc] = useState<Document | null>(entry.doc);
   const [irVersion, setIrVersion] = useState(0);
   const [prefs, setPrefs] = useState<Prefs>(loadPrefs);
   const [located, setLocated] = useState<string | null>(null);
@@ -105,7 +108,6 @@ export function ReaderView({ docId, title, byline }: { docId: string; itemId: st
   const [reflowScroll, setReflowScroll] = useState(0);
   const firstVisible = useRef<string | null>(null);
   const prevDoc = useRef<Document | null>(null);
-  const loadedParse = useRef<string | null>(null);
   // 右侧面板：文内搜索、总结、问答、术语表共用一个位置
   type Side = "search" | "summary" | "qa" | "glossary" | "kg" | "notes";
   const [side, setSide] = useState<Side | null>(null);
@@ -120,18 +122,17 @@ export function ReaderView({ docId, title, byline }: { docId: string; itemId: st
   const version = useApp((s) => s.documentVersion[docId] ?? 0);
   const settings = useApp((s) => s.settings);
   const toast = useApp((s) => s.toast);
-  const jobs = useApp((s) => s.jobs);
   const [reparseOpen, setReparseOpen] = useState(false);
   const [exportOpen, setExportOpen] = useState(false);
   const [focusAnn, setFocusAnn] = useState<string | null>(null);
   // 本文最近一次完成的解析任务：用同一引擎重新解析时引擎和版本号都不变，靠它触发重新拉 IR
-  const parsedAt = Object.values(jobs).reduce(
+  const parsedAt = useApp((state) => Object.values(state.jobs).reduce(
     (m, j) =>
       (j.kind === "parse" || j.kind === "parse_hq") && j.payload.doc_id === docId && j.status === "done" && (j.finished_at ?? "") > m
         ? (j.finished_at ?? "")
         : m,
     "",
-  );
+  ));
   const navigate = useApp((s) => s.navigate);
 
   const setPref = <K extends keyof Prefs>(k: K, v: Prefs[K]) =>
@@ -151,23 +152,24 @@ export function ReaderView({ docId, title, byline }: { docId: string; itemId: st
     (async () => {
       let s: DocumentStatus;
       try {
-        s = unwrap(await api().GET("/documents/{doc_id}", { params: { path: { doc_id: docId } } }));
+        s = await entry.readStatus(`${version}:${parsedAt}`);
       } catch (e) {
         if (!cancelled) toast(`加载文档失败：${e}`);
         return;
       }
       if (cancelled) return;
+      entry.status = s;
       setStatus(s);
       if (s.parse_status !== "ready") return;
       // 只有解析结果变了才重新拉 IR；嵌入状态之类的变化也会发 document 事件
       const parseKey = [s.parser_engine, s.parser_version, s.normalizer_version, parsedAt].join("|");
-      if (parseKey === loadedParse.current) return;
+      if (parseKey === entry.parseKey) return;
       try {
         // 重新解析后 IR 原地替换：不用 HTTP 缓存（旧版本 Core 的响应没有 Cache-Control，会被启发式缓存）
-        const ir = (await (await rawFetch(`/documents/${docId}/ir`, { cache: "no-cache" })).json()) as Document;
+        const { doc: ir, size } = await entry.readDocument(parseKey);
         if (cancelled) return;
         prevDoc.current = doc;
-        loadedParse.current = parseKey;
+        entry.saveDocument(parseKey, ir, size);
         setDoc(ir);
         setIrVersion((v) => v + 1);
       } catch (e) {
@@ -179,11 +181,9 @@ export function ReaderView({ docId, title, byline }: { docId: string; itemId: st
     };
     // doc 只用于记录升级前的版本，不作为依赖
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [docId, version, parsedAt, toast]);
+  }, [entry, version, parsedAt, toast]);
 
-  // 重排正文要渲染全部块和公式，放在低优先级里：打开文献时界面和侧栏动画不被它占住
-  const reflowDoc = useDeferredValue(doc);
-  const index = useMemo(() => (doc ? buildPageIndex(doc.blocks) : new Map()), [doc]);
+  const index = entry.index;
   const byId = useMemo(() => new Map(doc?.blocks.map((b) => [b.id, b]) ?? []), [doc]);
 
   // IR 升级（快速模式 → MinerU）后保持阅读位置：按旧块的坐标在新 IR 里找对应块
@@ -206,9 +206,9 @@ export function ReaderView({ docId, title, byline }: { docId: string; itemId: st
   const lang = settings?.target_lang ?? "zh-CN";
   const translationOn = prefs.mode !== "off" && prefs.layout !== "pdf";
   // 本文最近的整篇翻译任务：进度变化时把新译文合并进来
-  const docJob = Object.values(jobs)
+  const docJob = useApp((state) => Object.values(state.jobs)
     .filter((j) => j.kind === "translate_doc" && j.payload.doc_id === docId && j.payload.lang === lang)
-    .sort((a, b) => (a.created_at < b.created_at ? 1 : -1))[0];
+    .sort((a, b) => (a.created_at < b.created_at ? 1 : -1))[0]);
   const translatingAll = docJob?.status === "queued" || docJob?.status === "running";
   const translation = useTranslations(
     doc,
@@ -334,9 +334,9 @@ export function ReaderView({ docId, title, byline }: { docId: string; itemId: st
     return () => window.removeEventListener("keydown", onKey);
   }, []);
 
-  const parsing = Object.values(jobs).find(
+  const parsing = useApp((state) => Object.values(state.jobs).find(
     (j) => (j.kind === "parse" || j.kind === "parse_hq") && j.payload.doc_id === docId && (j.status === "running" || j.status === "queued"),
-  );
+  ));
   const ready = status?.parse_status === "ready" && doc;
   const layout: Layout = ready ? prefs.layout : "pdf";
 
@@ -562,7 +562,8 @@ export function ReaderView({ docId, title, byline }: { docId: string; itemId: st
           )}
           {layout !== "reflow" && (
             <PdfView
-              docId={docId}
+              entry={entry}
+              pages={doc?.source.pages}
               highlight={pdfHighlight}
               marks={pdfMarks}
               scrollKey={pdfScroll}
@@ -581,9 +582,10 @@ export function ReaderView({ docId, title, byline }: { docId: string; itemId: st
               onReset={() => setPref("split", DEFAULT_PREFS.split)}
             />
           )}
-          {layout !== "pdf" && reflowDoc && (
+          {layout !== "pdf" && doc && (
             <ReflowView
-              doc={reflowDoc}
+              key={doc.parser.created_at}
+              doc={doc}
               mode={prefs.mode}
               translations={states}
               located={located}

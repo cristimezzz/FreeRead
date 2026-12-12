@@ -38,6 +38,7 @@ interface Props {
 }
 
 const NO_MARKS: Mark[] = [];
+const GROUP_SIZE = 12;
 
 interface Toolbar {
   sel: { blockId: string; start: number; end: number };
@@ -51,6 +52,70 @@ export function ReflowView(p: Props) {
   const order = useMemo(() => new Map(p.doc.blocks.map((b, i) => [b.id, i])), [p.doc]);
   const onVisible = useRef(p.onVisible);
   onVisible.current = p.onVisible;
+  const { sections, sectionById, figures } = useMemo(() => {
+    const groups = groupFigures(p.doc.blocks);
+    const figures = new Map(groups.map((group) => [group.caption.id, group]));
+    const grouped = new Set(groups.flatMap(({ panels, labels }) => [...panels, ...labels].map(({ block }) => block.id)));
+    const blocks = p.doc.blocks.filter((block) => !grouped.has(block.id));
+    const sections: Block[][] = [];
+    const sectionById = new Map<string, number>();
+    for (let start = 0; start < blocks.length; start += GROUP_SIZE) {
+      const section = blocks.slice(start, start + GROUP_SIZE);
+      for (const block of section) {
+        sectionById.set(block.id, sections.length);
+        const group = figures.get(block.id);
+        if (group) for (const part of [...group.panels, ...group.labels]) sectionById.set(part.block.id, sections.length);
+      }
+      sections.push(section);
+    }
+    return { sections, sectionById, figures };
+  }, [p.doc]);
+  const [mounted, setMounted] = useState(() => new Set([0, 1]));
+  const target = p.located ? sectionById.get(p.located) : undefined;
+  const heights = useRef(new Map<number, number>());
+
+  useEffect(() => {
+    const article = root.current;
+    if (!article || sections.length <= 2) return;
+    const nearby = new Set<number>([0, 1]);
+    const refresh = () => {
+      const next = new Set(nearby);
+      const selection = window.getSelection();
+      const range = selection?.rangeCount && !selection.isCollapsed ? selection.getRangeAt(0) : null;
+      for (const el of article.querySelectorAll<HTMLElement>("[data-section][data-mounted]")) {
+        if (range?.intersectsNode(el) || el.contains(document.activeElement)) next.add(Number(el.dataset.section));
+      }
+      setMounted((previous) => previous.size === next.size && [...next].every((id) => previous.has(id)) ? previous : next);
+    };
+    const observer = new IntersectionObserver((entries) => {
+      for (const entry of entries) {
+        const id = Number((entry.target as HTMLElement).dataset.section);
+        if (entry.isIntersecting) nearby.add(id);
+        else nearby.delete(id);
+      }
+      refresh();
+    }, { root: article.parentElement, rootMargin: "125% 0px" });
+    const resize = new ResizeObserver((entries) => {
+      for (const { target, contentRect } of entries) {
+        const el = target as HTMLElement;
+        if (el.hasAttribute("data-mounted") && contentRect.height > 0) {
+          heights.current.set(Number(el.dataset.section), contentRect.height);
+        }
+      }
+    });
+    article.querySelectorAll("[data-section]").forEach((section) => {
+      observer.observe(section);
+      resize.observe(section);
+    });
+    document.addEventListener("selectionchange", refresh);
+    article.addEventListener("focusout", refresh);
+    return () => {
+      observer.disconnect();
+      resize.disconnect();
+      document.removeEventListener("selectionchange", refresh);
+      article.removeEventListener("focusout", refresh);
+    };
+  }, [sections]);
 
   useEffect(() => {
     const el = root.current;
@@ -73,7 +138,7 @@ export function ReflowView(p: Props) {
     );
     el.querySelectorAll("[data-block-id]").forEach((n) => io.observe(n));
     return () => io.disconnect();
-  }, [p.doc, order]);
+  }, [p.doc, order, mounted, target]);
 
   useEffect(() => {
     if (!p.located) return;
@@ -89,13 +154,6 @@ export function ReflowView(p: Props) {
   const assetPaths = useMemo(() => new Map(p.doc.assets.map((a) => [a.id, a.path])), [p.doc]);
   const { engine, engine_version, created_at } = p.doc.parser;
   const figureVersion = `${engine}:${engine_version}:${created_at}`;
-  const { figures, grouped } = useMemo(() => {
-    const groups = groupFigures(p.doc.blocks);
-    return {
-      figures: new Map(groups.map((group) => [group.caption.id, group])),
-      grouped: new Set(groups.flatMap(({ panels, labels }) => [...panels, ...labels].map(({ block }) => block.id))),
-    };
-  }, [p.doc]);
 
   // 选中原文 → 浮出高亮工具条（fixed 定位在选区上方）
   const [toolbar, setToolbar] = useState<Toolbar | null>(null);
@@ -165,47 +223,60 @@ export function ReflowView(p: Props) {
         onMouseUp={onMouseUp}
         onMouseDown={() => toolbar && setToolbar(null)}
       >
-        {p.doc.blocks.map((b) => {
-          if (grouped.has(b.id)) return null;
-          const block = (
-            <BlockView
-              key={b.id}
-              block={b}
-              docId={p.doc.doc_id}
-              assetPath={b.asset_id ? assetPaths.get(b.asset_id) : undefined}
-              assetVersion={created_at}
-              mode={TRANSLATABLE.has(b.type) ? p.mode : "off"}
-              translation={p.translations[b.id]}
-              located={p.located === b.id}
-              onLocate={p.onLocate}
-              marks={p.marks?.[b.id] ?? NO_MARKS}
-              wholeMark={p.wholeMarks?.[b.id]}
-              onMarkClick={p.onMarkClick}
-            />
-          );
-          const group = figures.get(b.id);
-          if (!group) return block;
-          const figure = (
-            <FigureGroupView
-              key={`${p.doc.doc_id}:${figureVersion}:${b.id}:${group.page}:${group.bbox.join(",")}`}
-              group={group}
-              docId={p.doc.doc_id}
-              version={figureVersion}
-              assetPaths={assetPaths}
-              located={p.located}
-              wholeMarks={p.wholeMarks}
-              onLocate={p.onLocate}
-            />
-          );
+        {sections.map((section, index) => {
+          const show = mounted.has(index) || (target !== undefined && Math.abs(target - index) <= 1);
           return (
-            <Fragment key={b.id}>
-              {group.captionAbove ? [block, figure] : [figure, block]}
-            </Fragment>
+            <div
+              key={index}
+              data-section={index}
+              data-mounted={show ? "" : undefined}
+              style={show ? undefined : { height: heights.current.get(index) ?? section.length * p.fontSize * 5 }}
+            >
+              {show && section.map(renderBlock)}
+            </div>
           );
         })}
       </article>
     </div>
   );
+
+  function renderBlock(b: Block) {
+    const block = (
+      <BlockView
+        key={b.id}
+        block={b}
+        docId={p.doc.doc_id}
+        assetPath={b.asset_id ? assetPaths.get(b.asset_id) : undefined}
+        assetVersion={created_at}
+        mode={TRANSLATABLE.has(b.type) ? p.mode : "off"}
+        translation={p.translations[b.id]}
+        located={p.located === b.id}
+        onLocate={p.onLocate}
+        marks={p.marks?.[b.id] ?? NO_MARKS}
+        wholeMark={p.wholeMarks?.[b.id]}
+        onMarkClick={p.onMarkClick}
+      />
+    );
+    const group = figures.get(b.id);
+    if (!group) return block;
+    const figure = (
+      <FigureGroupView
+        key={`${p.doc.doc_id}:${figureVersion}:${b.id}:${group.page}:${group.bbox.join(",")}`}
+        group={group}
+        docId={p.doc.doc_id}
+        version={figureVersion}
+        assetPaths={assetPaths}
+        located={p.located}
+        wholeMarks={p.wholeMarks}
+        onLocate={p.onLocate}
+      />
+    );
+    return (
+      <Fragment key={b.id}>
+        {group.captionAbove ? [block, figure] : [figure, block]}
+      </Fragment>
+    );
+  }
 }
 
 interface BlockProps {

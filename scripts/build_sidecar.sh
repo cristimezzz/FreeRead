@@ -62,12 +62,16 @@ dist="$build/dist"
 echo "==> PyInstaller --onedir"
 "$python" -m PyInstaller --onedir --noconfirm --clean --console \
   --name freeread-core \
-  --collect-submodules uvicorn \
-  --collect-submodules alembic \
+  --hidden-import uvicorn.loops.auto --hidden-import uvicorn.loops.asyncio --hidden-import uvicorn.loops.uvloop \
+  --hidden-import uvicorn.protocols.http.httptools_impl --hidden-import uvicorn.lifespan.on \
+  --hidden-import alembic.op --hidden-import alembic.context \
+  --exclude-module alembic.testing --exclude-module sqlalchemy.testing \
+  --exclude-module numpy --exclude-module onnxruntime --exclude-module tokenizers \
+  --exclude-module uvicorn.protocols.websockets --exclude-module watchfiles \
+  --exclude-module pytest --exclude-module tkinter --exclude-module pip \
   --hidden-import sqlalchemy.dialects.sqlite \
   --copy-metadata pymupdf \
   --add-binary "${vec_path}:sqlite_vec" \
-  --collect-binaries onnxruntime \
   --add-data "${migrations}:freeread/infra/db/migrations" \
   --add-data "${prompts}:prompts" \
   --add-data "${engine_scripts}:engines" \
@@ -77,6 +81,9 @@ echo "==> PyInstaller --onedir"
   "$entry"
 
 onedir="$dist/freeread-core"
+if [ "$(uname -s)" = Darwin ]; then
+  "$python" "$root/scripts/ci/deduplicate_mupdf.py" "$onedir/_internal"
+fi
 for required in \
   freeread-core \
   _internal/freeread/infra/db/migrations/env.py \
@@ -85,6 +92,7 @@ for required in \
   _internal/prompts/templates/summary.yaml \
   "_internal/sqlite_vec/$vec_lib" \
   _internal/engines/mineru_worker.py \
+  _internal/engines/embedding_worker.py \
   _internal/engines/run_docling.py; do
   [ -e "$onedir/$required" ] || { echo "onedir 产物缺少 $required" >&2; exit 1; }
 done

@@ -100,12 +100,11 @@ export function useKg(docId: string, enabled: boolean) {
   const [graph, setGraph] = useState<KgGraph | null>(null);
   const [consent, setConsent] = useState<{ providerId: string; message: string } | null>(null);
   const toast = useApp((s) => s.toast);
-  const jobs = useApp((s) => s.jobs);
 
   // 本文档最近的抽取任务
-  const job = Object.values(jobs)
+  const job = useApp((state) => Object.values(state.jobs)
     .filter((j) => j.kind === "kg_extract" && j.payload.doc_id === docId)
-    .sort((a, b) => (a.created_at < b.created_at ? 1 : -1))[0];
+    .sort((a, b) => (a.created_at < b.created_at ? 1 : -1))[0]);
   const extracting = job?.status === "queued" || job?.status === "running";
   const jobKey = job ? `${job.id}:${job.status}` : "";
 

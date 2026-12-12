@@ -186,7 +186,9 @@ def run(argv: list[str] | None = None) -> None:
         print(f"session token: {token}")
 
     app = create_app(token, args.data_dir)
-    config = uvicorn.Config(app, host="127.0.0.1", port=args.port)
+    config = uvicorn.Config(
+        app, host="127.0.0.1", port=args.port, ws="none", http="httptools", access_log=False
+    )
     # 兜底：日志里出现已知密钥都替换为 ***。uvicorn 的 logger 不向 root 传播，
     # 要在 Config（它会配置日志）之后给各自的 handler 都挂上。
     redactor = RedactingFilter(app.state.ctx.secrets)

@@ -26,13 +26,13 @@ export function LocalEmbeddingControls({
   const [error, setError] = useState("");
   const jobs = useApp((s) => s.jobs);
   const downloads = Object.values(jobs).filter((job) => job.kind === "model_download");
-  const completed = downloads.filter((job) => job.status === "done").map((job) => job.id).join(",");
+  const completed = downloads.map((job) => `${job.id}:${job.status}:${job.message?.startsWith("模型 ·")}`).join(",");
   const selected = models.find((model) => model.id === modelId) ?? models.find((model) => model.recommended);
   const job = downloads
     .filter((job) => job.payload.model === selected?.id)
     .sort((a, b) => b.created_at.localeCompare(a.created_at) || b.id.localeCompare(a.id))[0];
   const active = job?.status === "running" || job?.status === "queued";
-  const installed = selected?.downloaded;
+  const installed = selected?.downloaded && selected.runtime_ready;
   const current = embedding.source === "local" && selected?.id === embedding.local_model;
   const downloadSource = mirror.trim() || DEFAULT_MIRROR;
 
@@ -103,12 +103,17 @@ export function LocalEmbeddingControls({
             />
           </Row>
           <Row
-            title={`下载大小约 ${Math.round(selected.size_bytes / (1 << 20))} MiB`}
+            title={`本地推理环境 · 约 ${Math.round(selected.runtime_size_bytes / (1 << 20))} MiB`}
+            desc={selected.runtime_ready ? "已安装，所有本地模型共用" : "首次安装需要联网，下载量随平台及已有组件变化。"}
+          />
+          <Row
+            title={`模型 · ${Math.round(selected.size_bytes / (1 << 20))} MiB${selected.downloaded ? " · 已下载" : ""}`}
             desc={
               <span className="block break-words" role="status">
-                {installed ? "已下载" : job?.status === "failed" ? `下载失败：${job.error ?? "请重试"}` :
+                {installed ? "已就绪" : job?.status === "failed" ? `下载失败：${job.error ?? "请重试"}` :
                   job?.status === "queued" ? "等待下载" : job?.status === "running" ?
-                    `下载中 ${Math.round(job.progress * 100)}%` : "未下载"}
+                    `${job.message ?? "下载中"} · ${Math.round(job.progress * 100)}%` :
+                    selected.downloaded ? "等待安装推理环境" : "未下载"}
                 {active && <ProgressBar value={job.progress} className="mt-2 block w-40 max-w-full" />}
               </span>
             }
@@ -117,7 +122,8 @@ export function LocalEmbeddingControls({
               <Button variant="outline" size="sm" disabled={saving} onClick={() => void apply()}>
                 {active || installed
                   ? current ? "保存下载源" : "使用此模型"
-                  : job?.status === "failed" ? "重试下载" : "下载模型"}
+                  : job?.status === "failed" ? "重试下载" : selected.downloaded ? "安装环境" :
+                    selected.runtime_ready ? "下载模型" : "安装环境并下载模型"}
               </Button>
             )}
           </Row>

@@ -6,13 +6,16 @@
 
 import asyncio
 import logging
+from functools import lru_cache
 from typing import Literal
 
+import httpx
 from pydantic import BaseModel
 from sqlalchemy import select
 
 from freeread.infra.db.engine import SessionFactory
 from freeread.infra.db.models import BlockRow, DocumentRow, EmbeddingChunkRow
+from freeread.infra.llm.errors import LLMError
 from freeread.infra.search import fts
 from freeread.infra.search.hybrid import rrf_merge
 from freeread.infra.search.text import block_plain_text
@@ -22,6 +25,7 @@ log = logging.getLogger(__name__)
 
 CANDIDATES = 50
 Mode = Literal["fts", "vector"]
+SearchMode = Literal["keyword", "hybrid"]
 
 
 class SearchHit(BaseModel):
@@ -45,42 +49,53 @@ class SearchService:
     def __init__(self, sessions: SessionFactory, embed: EmbedService) -> None:
         self._sessions = sessions
         self._embed = embed
+        self._cached = lru_cache(maxsize=128)(self._search)
 
-    async def search_document(self, doc_id: str, query: str, k: int = 20) -> SearchResponse:
+    async def search_document(
+        self, doc_id: str, query: str, k: int = 20, mode: SearchMode = "hybrid"
+    ) -> SearchResponse:
         query = query.strip()
         if not query:
             return SearchResponse(query=query, modes=[], hits=[])
-        semantic = await self._semantic_ready(doc_id)
+        updated, status = await asyncio.to_thread(self._version, doc_id)
+        version = (doc_id, updated, status, self._embed.index_version)
         q_vec = None
-        if semantic:
+        if mode == "hybrid" and status in ("ready", "embedding"):
             try:
-                q_vec = await self._embed.embed_query(query)
-            except Exception:  # 嵌入服务出错时退回纯关键词，不让搜索整个失败
-                log.warning("query embedding failed; falling back to keyword search", exc_info=True)
-        return await asyncio.to_thread(self._search, doc_id, query, q_vec, k)
+                result = await self._embed.embed_query(query, version)
+                if result:
+                    q_vec = result[0], tuple(result[1])
+            except (LLMError, httpx.HTTPError, RuntimeError, ValueError, OSError):
+                log.warning("query embedding failed; falling back to keyword search")
+        return await asyncio.to_thread(self._cached, doc_id, query, q_vec, k, version)
 
-    async def _semantic_ready(self, doc_id: str) -> bool:
-        def check() -> bool:
-            with self._sessions() as s:
-                return s.scalar(
-                    select(DocumentRow.embed_status).where(DocumentRow.doc_id == doc_id)
-                ) in ("ready", "embedding")  # 重新嵌入期间旧向量仍可用
-
-        return await asyncio.to_thread(check)
+    def _version(self, doc_id: str) -> tuple[str, str]:
+        with self._sessions() as session:
+            row = session.execute(
+                select(DocumentRow.updated_at, DocumentRow.embed_status).where(
+                    DocumentRow.doc_id == doc_id
+                )
+            ).one_or_none()
+            if row is None:
+                raise LookupError(f"文档 {doc_id} 不存在")
+            return row.updated_at, row.embed_status
 
     def _search(
-        self, doc_id: str, query: str, q_vec: tuple[str, list[float]] | None, k: int
+        self,
+        doc_id: str,
+        query: str,
+        q_vec: tuple[str, tuple[float, ...]] | None,
+        k: int,
+        version: tuple,
     ) -> SearchResponse:
         with self._sessions() as s:
-            if s.get(DocumentRow, doc_id) is None:
-                raise LookupError(f"文档 {doc_id} 不存在")
             fts_hits = fts.search(s, query, doc_id, CANDIDATES)
             rankings: dict[str, list[str]] = {"fts": [h.block_id for h in fts_hits]}
             modes: list[Mode] = ["fts"]
 
-            state = self._embed.index.state(s)
+            state = self._embed.index.state(s) if q_vec else None
             if q_vec is not None and state is not None and state.model == q_vec[0]:
-                vec_hits = self._embed.index.knn(s, q_vec[1], CANDIDATES, doc_id)
+                vec_hits = self._embed.index.knn(s, list(q_vec[1]), CANDIDATES, doc_id)
                 chunk_blocks = dict(
                     s.execute(
                         select(EmbeddingChunkRow.rowid, EmbeddingChunkRow.block_ids).where(
@@ -94,10 +109,13 @@ class SearchService:
                 modes.append("vector")
 
             merged = rrf_merge(rankings)[:k]
+            fields = [BlockRow.block_id, BlockRow.type, BlockRow.anchors]
+            if "vector" in modes:
+                fields.extend([BlockRow.text, BlockRow.inlines, BlockRow.html])
             blocks = {
                 b.block_id: b
-                for b in s.scalars(
-                    select(BlockRow).where(
+                for b in s.execute(
+                    select(*fields).where(
                         BlockRow.doc_id == doc_id,
                         BlockRow.block_id.in_([key for key, _, _ in merged]),
                     )
@@ -110,9 +128,9 @@ class SearchService:
             b = blocks.get(block_id)
             if b is None:  # 块在嵌入之后被重新解析替换了
                 continue
-            snippet = snippets.get(block_id) or fts.highlight(
-                block_plain_text(b.type, b.text, b.inlines, b.html), terms
-            )
+            snippet = snippets.get(block_id)
+            if snippet is None:
+                snippet = fts.highlight(block_plain_text(b.type, b.text, b.inlines, b.html), terms)
             hits.append(
                 SearchHit(
                     doc_id=doc_id,

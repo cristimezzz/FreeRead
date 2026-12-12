@@ -50,6 +50,9 @@ class FakeEmbedder(LocalEmbedder):
     def is_downloaded(self) -> bool:
         return True
 
+    def runtime_ready(self) -> bool:
+        return True
+
     def token_len(self, text: str) -> int:
         return approx_tokens(text)
 
@@ -261,6 +264,35 @@ async def test_embed_requires_downloaded_model(ctx, tmp_path):
     assert job.kind == "model_download" and ctx.embed.request_download().id == job.id
 
 
+def test_existing_weights_do_not_imply_installed_runtime(ctx, monkeypatch):
+    local = ctx.embed.local_embedder()
+    monkeypatch.setattr(local, "is_downloaded", lambda: True)
+    status = ctx.embed.status()
+    assert status.downloaded and not status.runtime_ready and not status.ready
+    assert status.not_ready == "runtime_not_installed"
+    assert status.runtime_size_bytes > 0
+    assert not any(model.runtime_ready for model in ctx.embed.models())
+    assert ctx.embed.try_backend() is None
+
+
+async def test_keyword_skips_inference_and_hybrid_cache_expires(ctx, tmp_path):
+    fake = use_fake_local(ctx)
+    doc_id = await import_doc(ctx, tmp_path)
+    await ctx.parse.run(doc_id, "pymupdf", noop)
+    job = job_ctx({"doc_id": doc_id})
+    await ctx.embed.run_embed_job(job)
+    fake.calls.clear()
+    keyword = await ctx.search.search_document(doc_id, "benchmark", mode="keyword")
+    assert keyword.modes == ["fts"] and not fake.calls
+    for _ in range(2):
+        result = await ctx.search.search_document(doc_id, "benchmark")
+        assert result.modes == ["fts", "vector"]
+    assert fake.calls == [["benchmark"]]
+    await ctx.embed.run_embed_job(job)
+    await ctx.search.search_document(doc_id, "benchmark")
+    assert fake.calls == [["benchmark"], ["benchmark"]]
+
+
 async def test_embed_job_writes_chunks_and_reuses_vectors(ctx, tmp_path):
     fake = use_fake_local(ctx)
     doc_id = await import_doc(ctx, tmp_path)
@@ -431,6 +463,18 @@ def test_search_and_embedding_api(client, tmp_path):
     assert r.status_code == 200
     body = r.json()
     assert body["modes"] == ["fts"] and body["hits"][0]["block_id"] == "b_0012"
+    assert (
+        client.get(
+            f"/documents/{doc_id}/search", params={"q": "Precision", "mode": "keyword"}
+        ).json()
+        == body
+    )
+    assert (
+        client.get(
+            f"/documents/{doc_id}/search", params={"q": "Precision", "mode": "other"}
+        ).status_code
+        == 422
+    )
     assert client.get("/documents/nope/search", params={"q": "x"}).status_code == 404
 
     st = client.get("/embedding/status").json()
@@ -451,6 +495,7 @@ def test_search_and_embedding_api(client, tmp_path):
 async def test_real_local_model_ranks_semantically(tmp_path, model, query, dim):
     """需要网络下载真实模型。pytest -m slow 运行。"""
     embedder = LocalEmbedder(MODELS[model], tmp_path)
+    await embedder.install_runtime(noop)
     async with httpx.AsyncClient(timeout=120) as client:
         await embedder.download(client, "https://huggingface.co")
     q = np.array(embedder.embed([query], "query"))
@@ -462,5 +507,6 @@ async def test_real_local_model_ranks_semantically(tmp_path, model, query, dim):
     assert q.shape == (1, dim) and p.shape == (2, dim)
     assert np.allclose(np.linalg.norm(q, axis=1), 1)
     assert np.allclose(np.linalg.norm(p, axis=1), 1)
+    embedder.close()
     sims = q @ p.T
     assert sims[0, 0] > sims[0, 1]

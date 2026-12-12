@@ -10,7 +10,7 @@ from freeread.config import DataPaths
 from freeread.infra.db import migrate
 from freeread.infra.db.base import Base, include_name, new_ulid, utcnow
 from freeread.infra.db.engine import make_engine
-from freeread.infra.db.models import SettingRow
+from freeread.infra.db.models import ItemRow, SettingRow
 from freeread.infra.search import fts
 
 
@@ -49,6 +49,33 @@ def test_migrations_match_models(tmp_path):
         mc = MigrationContext.configure(conn, opts={"include_name": include_name})
         diff = compare_metadata(mc, Base.metadata)
     assert diff == []
+
+
+def test_items_fts_upgrade_and_downgrade(tmp_path):
+    path = tmp_path / "old.db"
+    engine = make_engine(path)
+    config = migrate.alembic_config(engine)
+    migrate.command.upgrade(config, "0013")
+    with Session(engine) as session, session.begin():
+        session.add(ItemRow(id="old", title="已有文献", item_type="article"))
+    assert migrate.upgrade(engine, path) == tmp_path / "old.db.bak-0013"
+    with engine.begin() as connection:
+        assert (
+            connection.scalar(text("SELECT title FROM items_fts WHERE items_fts MATCH '已有文献'"))
+            == "已有文献"
+        )
+        connection.execute(text("UPDATE items SET title = 'changed' WHERE id = 'old'"))
+        assert not connection.scalar(
+            text("SELECT title FROM items_fts WHERE items_fts MATCH '已有文献'")
+        )
+        assert (
+            connection.scalar(text("SELECT title FROM items_fts WHERE items_fts MATCH 'change'"))
+            == "changed"
+        )
+    migrate.command.downgrade(config, "0013")
+    with Session(engine) as session:
+        assert session.get(ItemRow, "old").title == "changed"
+    assert "items_fts" not in inspect(engine).get_table_names()
 
 
 def test_upgrade_backs_up_existing_database(tmp_path, monkeypatch):

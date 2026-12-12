@@ -161,4 +161,5 @@ class AppContext:
         )
 
     def close(self) -> None:
+        self.embed.close()
         self.engine.dispose()

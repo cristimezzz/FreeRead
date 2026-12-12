@@ -11,7 +11,6 @@ chunk_rowid 对应 embedding_chunks.rowid。维度取决于模型，所以表在
 from dataclasses import dataclass
 from typing import Protocol
 
-import numpy as np
 import sqlite_vec
 from sqlalchemy import Engine, text
 from sqlalchemy.orm import Session
@@ -133,7 +132,7 @@ class SqliteVecIndex:
             for r, blob in s.execute(
                 text(f"SELECT chunk_rowid, embedding FROM {table} WHERE chunk_rowid IN ({marks})")
             ):
-                out[r] = np.frombuffer(blob, dtype=np.float32).tolist()
+                out[r] = memoryview(blob).cast("f").tolist()
         return out
 
     def upsert(self, s: Session, doc_id: str, rows: list[tuple[int, list[float]]]) -> None:

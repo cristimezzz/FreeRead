@@ -1,5 +1,5 @@
 import { invoke } from "@tauri-apps/api/core";
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { api, unwrap, type Schemas } from "../../api/client";
 import { isTauri } from "../../api/core";
 import { useApp } from "../../app/store";
@@ -11,6 +11,8 @@ import { Button } from "../../components/ui/button";
 import { Input } from "../../components/ui/input";
 import { Progress } from "../../components/ui/progress";
 import { ReparseDialog } from "../reader/ReparseDialog";
+import { invalidateReader } from "../reader/readerCache";
+import { remember, useSearchInput } from "../useSearchInput";
 import { defaultDoc, formatAuthors, ItemList } from "./ItemList";
 
 type Item = Schemas["ItemOut"];
@@ -57,12 +59,13 @@ function focusItem(id: string): void {
 export function LibraryView() {
   const collections = useApp((s) => s.collections);
   const selected = useApp((s) => s.collectionId);
-  const [query, setQuery] = useState("");
-  const [debounced, setDebounced] = useState("");
   const [items, setItems] = useState<Item[]>([]);
   const [total, setTotal] = useState(0);
   const [loading, setLoading] = useState(false);
   const libraryVersion = useApp((s) => s.libraryVersion);
+  const cache = useMemo(() => new Map<string, Schemas["ItemPage"]>(), [selected, libraryVersion]);
+  const { query, setQuery, term: debounced, input, submit, pending } = useSearchInput((term) => cache.has(term));
+  const request = useRef<AbortController | null>(null);
   const seq = useRef(0); // 只采用最后一次请求的结果：搜索输入、切换分类时旧响应可能后到
   const loaded = useRef(0);
   const seenVersion = useRef(libraryVersion);
@@ -75,11 +78,6 @@ export function LibraryView() {
   const [removing, setRemoving] = useState<Item[] | null>(null);
   const [reparseDoc, setReparseDoc] = useState<string | null>(null);
   const searchRef = useRef<HTMLInputElement>(null);
-
-  useEffect(() => {
-    const t = setTimeout(() => setDebounced(query.trim()), 250);
-    return () => clearTimeout(t);
-  }, [query]);
 
   // 换分类、换搜索词时清空勾选；列表刷新后丢掉已经不在列表里的
   useEffect(() => {
@@ -106,10 +104,14 @@ export function LibraryView() {
   const load = useCallback(
     async (offset: number, limit = PAGE) => {
       const id = ++seq.current;
-      setLoading(true);
+      request.current?.abort();
+      const controller = request.current = new AbortController();
+      const cached = offset === 0 && limit === PAGE ? cache.get(debounced) : undefined;
+      if (!cached) setLoading(true);
       try {
-        const page = unwrap(
+        const page = cached ?? unwrap(
           await api().GET("/library/items", {
+            signal: controller.signal,
             params: {
               query: {
                 collection_id: selected,
@@ -121,30 +123,27 @@ export function LibraryView() {
             },
           }),
         );
-        if (id !== seq.current) return;
+        if (id !== seq.current || controller.signal.aborted) return;
+        if (offset === 0 && limit === PAGE) remember(cache, debounced, page);
         setItems((prev) => (offset === 0 ? page.items : [...prev, ...page.items]));
         setTotal(page.total);
         if (!selected && !debounced) useApp.setState({ libraryTotal: page.total });
       } catch (e) {
-        if (id === seq.current) toast(`加载文献失败：${e}`);
+        if (id === seq.current && !controller.signal.aborted) toast(`加载文献失败：${e}`);
       } finally {
         if (id === seq.current) setLoading(false);
       }
     },
-    [selected, debounced, toast],
+    [selected, debounced, toast, cache],
   );
 
   useEffect(() => {
-    void load(0);
-  }, [load]);
-
-  // 同步 / 解析进度推送触发的刷新：保留已经点开的"加载更多"，不要退回第一页
-  const reload = useCallback(() => load(0, Math.min(MAX_PAGE, Math.max(PAGE, loaded.current))), [load]);
-  useEffect(() => {
-    if (seenVersion.current === libraryVersion) return;
+    if (pending) return;
+    const limit = seenVersion.current === libraryVersion ? PAGE : Math.min(MAX_PAGE, Math.max(PAGE, loaded.current));
     seenVersion.current = libraryVersion;
-    void reload();
-  }, [libraryVersion, reload]);
+    void load(0, limit);
+    return () => request.current?.abort();
+  }, [libraryVersion, load, pending]);
 
   const zoteroKey = collections.find((c) => c.id === selected)?.zotero_key ?? null;
 
@@ -230,6 +229,7 @@ export function LibraryView() {
       try {
         const r = await api().POST("/library/items/{item_id}/archive", { params: { path: { item_id: item.id } } });
         if (!r.response.ok) unwrap(r); // 204 没有响应体，unwrap 只用来抛出错误
+        for (const doc of item.documents) if (doc.doc_id) invalidateReader(doc.doc_id);
       } catch (e) {
         failed.push(item.id);
         error = e;
@@ -347,14 +347,14 @@ export function LibraryView() {
     "separator",
     { label: "搜索", icon: "search", shortcut: KEYS.search, onSelect: () => searchRef.current?.focus() },
     { label: "全选", shortcut: KEYS.checkAll, disabled: !items.length, onSelect: checkAll },
-    { label: "刷新列表", onSelect: () => void reload() },
+    { label: "刷新列表", onSelect: bumpLibrary },
   ];
 
   // 快捷键：只在文献库挂载时生效；对话框或菜单打开时让给它们。
   // 处理函数每次渲染都换成最新的，监听只注册一次。
   const onKey = useRef<(e: KeyboardEvent) => void>(() => {});
   onKey.current = (e) => {
-    if (e.defaultPrevented || isMenuOpen() || isModalOpen()) return;
+    if (e.isComposing || e.defaultPrevented || isMenuOpen() || isModalOpen()) return;
     const mod = e.ctrlKey || e.metaKey;
     const target = e.target instanceof Element ? e.target : null;
     const inSearch = target === searchRef.current;
@@ -517,10 +517,12 @@ export function LibraryView() {
             ref={searchRef}
             type="search"
             className="pl-9"
-            value={query}
+            {...input}
             placeholder={`搜索标题或作者（${KEYS.search}）`}
             aria-label="搜索文献"
-            onChange={(e) => setQuery(e.target.value)}
+            onKeyDown={(event) => {
+              if (event.key === "Enter" && !event.nativeEvent.isComposing) submit();
+            }}
           />
         </div>
         {checkedItems.length ? (

@@ -1,11 +1,11 @@
 # 数据模型
 
-- 版本：0.4
-- 更新日期：2026-11-26
+- 版本：0.5
+- 更新日期：2026-12-12
 - 决策依据：[ADR-0002](adr/0002-local-first-sqlite.md)
 - 实现：SQLAlchemy 2.x 模型 + Alembic 迁移（`core/freeread/infra/db/`）
 
-**实现状态**：迁移 `0001_initial_m1_schema` 建了 13 张表——items、collections、item_collections、item_tags、attachments、sync_state、documents、blocks、translations、jobs、llm_cache、llm_calls、settings；迁移 `0002_embeddings_fts`（M2）加了 embedding_chunks 和 FTS5 表 blocks_fts，向量表 vec_chunks_<dim> 运行时创建；迁移 `0003_summaries` 加了 summaries；迁移 `0004_qa` 加了 qa_sessions、qa_nodes；迁移 `0005_glossary` 加了 glossary_terms；迁移 `0006_annotations` 加了 annotations；迁移 `0007_sync_state_full` 给 sync_state 加了 last_full_sync_at；迁移 `0008_kg`（M3）加了 kg_entities、kg_entity_aliases、kg_mentions、kg_relations、kg_distinct；迁移 `0009_kg_merge_suggestions` 加了 kg_merge_suggestions；迁移 `0010_kg_per_doc` 改成每篇论文一张图：删掉 kg_entity_aliases、kg_distinct、kg_merge_suggestions，kg_entities 归属文档（旧图谱清空，kg_status 回到 pending）。items_fts 还没有建。
+迁移 `0001` 至 `0010` 建立文献库、任务、全文索引、向量片段、总结、批注、术语表与单篇知识图谱。`0011` 引入问答树，`0012` 增加模型调用缓存用量，`0013` 为全文索引引入独立内容表，`0014` 新增文献库标题与作者索引。
 
 ## 1. 总览
 
@@ -53,7 +53,9 @@ settings       sync_state
 | status | TEXT | `active` / `archived`（Zotero 里已删除的条目同步后归档，不物理删除） |
 | created_at / updated_at | TEXT | |
 
-索引：`ix_items_doi`、`ix_items_title`。FTS5 虚拟表 `items_fts(title, abstract, authors)`：计划，M1 的文献库搜索直接查 items。
+普通索引包括 `ix_items_doi` 和 `ix_items_title`。迁移 `0014` 以 `items` 为外部内容表，创建 `items_fts(title, authors)`，按 SQLite `rowid` 关联，使用 FTS5 trigram。升级时通过 `rebuild` 回填。插入、删除、修改标题或作者时，触发器在同一事务更新索引。降级只删除这三个触发器和虚拟表。
+
+检索至少三个字符时，先对原串和 JSON 转义串取候选行，再按原有 `LIKE` 转义规则核对标题和作者。短词直接匹配，分类、状态、排序及分页保持一致。详见 [ADR-0016](adr/0016-reader-search-runtime.md)。
 
 ### collections / item_collections / item_tags
 | 表 | 列 |
@@ -342,6 +344,6 @@ M2 实现了单篇线性对话（迁移 `0004_qa`）。M3 改为问答树（迁�
 
 ## 9. 迁移策略
 
-- 所有结构变更通过 Alembic 迁移（`infra/db/migrations/versions/`，当前 head 为 `0013`）；应用启动时自动升级，已有数据时升级前备份为 `freeread.db.bak-<旧版本>`。打包版的迁移脚本随 sidecar 一起分发（`scripts/build_sidecar.ps1` / `scripts/build_sidecar.sh`）。
+- 所有结构变更通过 Alembic 迁移（`infra/db/migrations/versions/`，当前 head 为 `0014`）。应用启动时自动升级，已有数据时升级前备份为 `freeread.db.bak-<旧版本>`。打包版的迁移脚本随 sidecar 一起分发（`scripts/build_sidecar.ps1` / `scripts/build_sidecar.sh`）。
 - 更换嵌入来源 / 模型时清空向量索引和 embedding_chunks，所有文档 `embed_status` 置回 `pending` 并重新排队（`EmbedService.enqueue_missing`，启动和保存设置时调用）。
 - IR 主版本升级见 [02-document-ir.md §9](02-document-ir.md)。

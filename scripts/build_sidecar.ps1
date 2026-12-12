@@ -62,7 +62,6 @@ if __name__ == "__main__":
 # PyMuPDF 快速解析器用 importlib.metadata 取版本号，要带上包元数据。
 # sqlite-vec 的 vec0.dll / vec0.so 在包目录里、由 sqlite_vec.loadable_path() 按路径加载，静态分析看不到；
 # 用 --add-binary 显式带上：--collect-binaries 在 Linux 上只认 lib*.so，会漏掉 vec0.so。
-# onnxruntime / tokenizers 由 pyinstaller-hooks-contrib 的 hook 收集原生库；嵌入模型本身不打包，首次使用时下载。
 # 提示词放在包外的 prompts/，运行时从 sys._MEIPASS/prompts 读（freeread/infra/llm/prompts.py）。
 $Migrations = Join-Path $Core "freeread/infra/db/migrations"
 $Prompts = Join-Path $Core "prompts"
@@ -74,12 +73,16 @@ $Dist = Join-Path $Build "dist"
 Write-Host "==> PyInstaller --onedir"
 & $Python -m PyInstaller --onedir --noconfirm --clean --console `
     --name freeread-core `
-    --collect-submodules uvicorn `
-    --collect-submodules alembic `
+    --hidden-import uvicorn.loops.auto --hidden-import uvicorn.loops.asyncio `
+    --hidden-import uvicorn.protocols.http.httptools_impl --hidden-import uvicorn.lifespan.on `
+    --hidden-import alembic.op --hidden-import alembic.context `
+    --exclude-module alembic.testing --exclude-module sqlalchemy.testing `
+    --exclude-module numpy --exclude-module onnxruntime --exclude-module tokenizers `
+    --exclude-module uvicorn.protocols.websockets --exclude-module watchfiles `
+    --exclude-module pytest --exclude-module tkinter --exclude-module pip `
     --hidden-import sqlalchemy.dialects.sqlite `
     --copy-metadata pymupdf `
     --add-binary "${VecPath}${Sep}sqlite_vec" `
-    --collect-binaries onnxruntime `
     --add-data "${Migrations}${Sep}freeread/infra/db/migrations" `
     --add-data "${Prompts}${Sep}prompts" `
     --add-data "${EngineScripts}${Sep}engines" `
@@ -97,6 +100,7 @@ foreach ($required in @(
         "_internal/prompts/templates/summary.yaml",
         "_internal/sqlite_vec/$VecLib",
         "_internal/engines/mineru_worker.py",
+        "_internal/engines/embedding_worker.py",
         "_internal/engines/run_docling.py"
     )) {
     if (-not (Test-Path (Join-Path $OneDir $required))) {
