@@ -57,6 +57,25 @@ describe("locate", () => {
 });
 
 describe("render", () => {
+  it("renders a distant citation without mounting the intervening reflow blocks", () => {
+    const root = document.createElement("div");
+    root.innerHTML = renderToStaticMarkup(createElement(ReflowView, {
+      doc: {
+        schema_version: "0.1.0", doc_id: "d_long", meta: {},
+        source: { pdf_sha256: "", page_count: 300, pages: [] },
+        parser: { engine: "pymupdf", engine_version: "1", created_at: "2026-12-12T00:00:00Z" },
+        blocks: Array.from({ length: 300 }, (_, index) =>
+          block(`block${index}`, index, [0, 0, 200, 20], { text: `Page ${index}` })),
+        assets: [],
+      },
+      mode: "off", fontSize: 17, located: "block299", scrollKey: 1,
+      onLocate: vi.fn(), onVisible: vi.fn(), translations: {},
+    }));
+    expect(root.querySelector('[data-block-id="block299"]')?.textContent).toContain("Page 299");
+    expect(root.querySelector('[data-block-id="block150"]')).toBeNull();
+    expect(root.querySelectorAll("[data-block-id]").length).toBeLessThan(60);
+  });
+
   it("maps math placeholders to latex and keeps unknown ones", () => {
     const segs = splitPlaceholders("Loss ⟦EQ1⟧ and ⟦CITE1⟧.", [{ key: "EQ1", kind: "math", latex: "\\alpha" }]);
     expect(segs).toEqual([

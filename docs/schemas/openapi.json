@@ -2695,6 +2695,20 @@
             }
           },
           {
+            "name": "mode",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "enum": [
+                "keyword",
+                "hybrid"
+              ],
+              "type": "string",
+              "default": "hybrid",
+              "title": "Mode"
+            }
+          },
+          {
             "name": "x-freeread-token",
             "in": "header",
             "required": false,
@@ -4632,6 +4646,15 @@
           "downloaded": {
             "type": "boolean",
             "title": "Downloaded"
+          },
+          "runtime_ready": {
+            "type": "boolean",
+            "title": "Runtime Ready"
+          },
+          "runtime_size_bytes": {
+            "type": "integer",
+            "title": "Runtime Size Bytes",
+            "default": 104857600
           }
         },
         "type": "object",
@@ -4641,7 +4664,8 @@
           "description",
           "recommended",
           "size_bytes",
-          "downloaded"
+          "downloaded",
+          "runtime_ready"
         ],
         "title": "EmbeddingModel"
       },
@@ -4711,7 +4735,8 @@
                   "unknown_model",
                   "route_not_configured",
                   "missing_api_key",
-                  "consent_required"
+                  "consent_required",
+                  "runtime_not_installed"
                 ]
               },
               {
@@ -4757,6 +4782,16 @@
             "type": "boolean",
             "title": "Downloaded",
             "default": false
+          },
+          "runtime_ready": {
+            "type": "boolean",
+            "title": "Runtime Ready",
+            "default": false
+          },
+          "runtime_size_bytes": {
+            "type": "integer",
+            "title": "Runtime Size Bytes",
+            "default": 104857600
           },
           "size_bytes": {
             "type": "integer",

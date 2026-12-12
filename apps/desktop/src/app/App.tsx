@@ -22,6 +22,7 @@ type Boot = { state: "starting" } | { state: "ready" } | { state: "error"; messa
 export default function App() {
   const [boot, setBoot] = useState<Boot>({ state: "starting" });
   const view = useApp((s) => s.view);
+  const connectionVersion = useApp((s) => s.connectionVersion);
   // 阅读器里侧栏收成图标栏。用延后的值：先渲染新页面，等它挂载完再开始宽度动画，动画不会被页面挂载卡住
   const sidebarOpen = useDeferredValue(view.name !== "reader");
   const settings = useApp((s) => s.settings);
@@ -128,7 +129,7 @@ export default function App() {
         <Sidebar />
         <SidebarInset className="min-w-0 min-h-0 pt-(--titlebar-h)">
           {view.name === "library" && <LibraryView />}
-          {view.name === "reader" && <ReaderView key={view.docId} {...view} />}
+          {view.name === "reader" && <ReaderView key={`${connectionVersion}:${view.docId}`} {...view} />}
           {view.name === "settings" && <SettingsView />}
           <JobsBar />
         </SidebarInset>

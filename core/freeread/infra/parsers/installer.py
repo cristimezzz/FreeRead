@@ -120,6 +120,20 @@ class EngineInstaller:
         """index_url：PyPI 镜像的 simple 索引，空为官方 PyPI。torch 仍走 --torch-backend 选的 PyTorch 源。"""
         if engine not in ENGINE_PACKAGES:
             raise InstallError(f"未知的解析引擎 {engine!r}")
+        await self.install_environment(
+            engine, ENGINE_PACKAGES[engine], IMPORT_CHECK[engine], report, index_url, torch=True
+        )
+
+    async def install_environment(
+        self,
+        engine: str,
+        packages: tuple[str, ...],
+        check: str,
+        report: Report,
+        index_url: str = "",
+        *,
+        torch: bool = False,
+    ) -> None:
         root = self.base
         root.mkdir(parents=True, exist_ok=True)
         final = root / engine
@@ -139,14 +153,17 @@ class EngineInstaller:
             env, log_path, report, 0.05, "创建 Python 环境",
         )  # fmt: skip
         python = venv_python(partial)
-        await report(0.15, "下载并安装引擎（含 PyTorch，可能有数 GB）")
+        await report(
+            0.15, "下载并安装引擎（含 PyTorch，可能有数 GB）" if torch else "安装本地推理环境"
+        )
         index = ["--default-index", index_url] if index_url else []
-        backends = torch_backends()
+        backends = torch_backends() if torch else [""]
         for i, backend in enumerate(backends):
             try:
+                options = ["--torch-backend", backend] if backend else ["--only-binary", ":all:"]
                 await self._run(
-                    [*uv, "pip", "install", "--python", str(python), "--torch-backend", backend,
-                     *index, *ENGINE_PACKAGES[engine]],
+                    [*uv, "pip", "install", "--python", str(python), *options,
+                     *index, *packages],
                     env, log_path, report, 0.15, "安装引擎",
                 )  # fmt: skip
                 break
@@ -157,7 +174,7 @@ class EngineInstaller:
                 await report(0.15, "GPU 版 PyTorch 安装失败，改装 CPU 版")
         await report(0.95, "检查安装结果")
         await self._run(
-            [str(python), "-c", IMPORT_CHECK[engine]],
+            [str(python), "-c", check],
             engine_env(),
             log_path,
             report,

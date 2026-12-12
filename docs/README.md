@@ -8,6 +8,7 @@
 | [03-data-model.md](03-data-model.md) | SQLite 数据模型与存储布局 | 草案 |
 | [04-roadmap.md](04-roadmap.md) | 里程碑与验收标准 | 草案 |
 | [library-ingest-benchmark.md](library-ingest-benchmark.md) | 批量导入、Zotero 同步和解析的复测结果 | 已定稿 |
+| [desktop-performance.md](desktop-performance.md) | macOS 安装体积、阅读与检索性能对照和原始数据 | 评审中 |
 | [m0/](m0/README.md) | M0 技术验证：解析评测、Zotero 本地 API、Tauri sidecar | 已完成 |
 | [m1/](m1/README.md) | M1 MVP：打包复测与验收 | 已完成 |
 | [m2/](m2/README.md) | M2 理解：检索、总结、问答、术语表、批注、Zotero 同步 | 已完成 |

@@ -1282,6 +1282,13 @@ export interface components {
             size_bytes: number;
             /** Downloaded */
             downloaded: boolean;
+            /** Runtime Ready */
+            runtime_ready: boolean;
+            /**
+             * Runtime Size Bytes
+             * @default 104857600
+             */
+            runtime_size_bytes: number;
         };
         /** EmbeddingSettings */
         EmbeddingSettings: {
@@ -1319,7 +1326,7 @@ export interface components {
             /** Ready */
             ready: boolean;
             /** Not Ready */
-            not_ready?: ("model_not_downloaded" | "unknown_model" | "route_not_configured" | "missing_api_key" | "consent_required") | null;
+            not_ready?: ("model_not_downloaded" | "unknown_model" | "route_not_configured" | "missing_api_key" | "consent_required" | "runtime_not_installed") | null;
             /** Message */
             message?: string | null;
             /** Local Model */
@@ -1331,6 +1338,16 @@ export interface components {
              * @default false
              */
             downloaded: boolean;
+            /**
+             * Runtime Ready
+             * @default false
+             */
+            runtime_ready: boolean;
+            /**
+             * Runtime Size Bytes
+             * @default 104857600
+             */
+            runtime_size_bytes: number;
             /**
              * Size Bytes
              * @default 0
@@ -3500,6 +3517,7 @@ export interface operations {
             query: {
                 q: string;
                 k?: number;
+                mode?: "keyword" | "hybrid";
             };
             header?: {
                 "x-freeread-token"?: string | null;

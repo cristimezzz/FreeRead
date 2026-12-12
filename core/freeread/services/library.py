@@ -748,10 +748,19 @@ class LibraryService:
                 ItemCollectionRow.collection_id == collection_id
             )
         if q:
-            # M1 用 LIKE；FTS5 在 M2 加入
+            escaped = json.dumps(q)[1:-1]
+            if len(q) >= 3 and "\0" not in q:
+                candidates = " OR ".join(
+                    '"' + term.replace('"', '""') + '"' for term in dict.fromkeys((q, escaped))
+                )
+                query = query.where(
+                    text(
+                        "items.rowid IN (SELECT rowid FROM items_fts WHERE items_fts MATCH :terms)"
+                    ).bindparams(terms=candidates)
+                )
             pattern = f"%{_escape_like(q)}%"
             # authors 列按 JSON 存储，非 ASCII 字符被转义成 \uXXXX，所以作者要用转义后的写法再匹配一次
-            json_pattern = f"%{_escape_like(json.dumps(q)[1:-1])}%"
+            json_pattern = f"%{_escape_like(escaped)}%"
             authors = func.cast(ItemRow.authors, String)
             query = query.where(
                 ItemRow.title.ilike(pattern, escape="\\")

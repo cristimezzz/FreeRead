@@ -20,7 +20,7 @@ if args[0] == "venv":
     print("Creating virtual environment at:", args[-1])
 elif args[0] == "pip":
     print("Resolved 3 packages")
-    backend = args[args.index("--torch-backend") + 1]
+    backend = args[args.index("--torch-backend") + 1] if "--torch-backend" in args else None
     if Path(__file__).with_name("fail").exists() or (
         Path(__file__).with_name("fail-gpu").exists() and backend != "cpu"
     ):
@@ -77,6 +77,27 @@ async def test_install_failure_leaves_no_engine(fake):
     (script.parent / "fail").unlink()
     await inst.install("docling", report)
     assert (root / "docling").is_dir()
+
+
+async def test_inference_retry_without_torch(fake, tmp_path):
+    from freeread.infra.embedding.local import PACKAGES, RUNTIME
+
+    script, root, inst = fake
+
+    async def report(progress, message):
+        pass
+
+    failure = script.parent / "fail"
+    failure.touch()
+    with pytest.raises(InstallError):
+        await inst.install_environment(RUNTIME, PACKAGES, "import json", report)
+    assert not (root / RUNTIME).exists()
+    failure.unlink()
+    await inst.install_environment(RUNTIME, PACKAGES, "import json", report)
+    assert (root / RUNTIME).is_dir()
+    log = (tmp_path / f"engine-install-{RUNTIME}.log").read_text(encoding="utf-8")
+    assert "--torch-backend" not in log
+    assert all(package in log for package in PACKAGES)
 
 
 async def test_install_falls_back_to_cpu_torch(fake, tmp_path):

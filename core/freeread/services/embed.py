@@ -13,18 +13,19 @@
 import asyncio
 import logging
 import threading
+from collections import OrderedDict
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from typing import Literal
 
 import httpx
 from pydantic import BaseModel
-from sqlalchemy import Engine, delete, select, update
+from sqlalchemy import Engine, delete, func, select, update
 
 from freeread.config import DataPaths
 from freeread.infra.db.engine import SessionFactory
 from freeread.infra.db.models import BlockRow, DocumentRow, EmbeddingChunkRow
-from freeread.infra.embedding.local import LocalEmbedder
+from freeread.infra.embedding.local import RUNTIME_BYTES, LocalEmbedder
 from freeread.infra.embedding.registry import DEFAULT_MODEL, MODELS, LocalModelSpec
 from freeread.infra.jobs.events import EventBus
 from freeread.infra.jobs.queue import JobOut, JobQueue, JobStatus
@@ -44,7 +45,7 @@ DOWNLOAD_TIMEOUT = httpx.Timeout(30.0, read=120.0)
 Kind = Literal["passage", "query"]
 NotReadyCode = Literal[
     "model_not_downloaded", "unknown_model", "route_not_configured", "missing_api_key",
-    "consent_required",
+    "consent_required", "runtime_not_installed",
 ]  # fmt: skip
 
 
@@ -73,6 +74,8 @@ class EmbeddingStatus(BaseModel):
     local_model: str | None = None
     local_label: str | None = None
     downloaded: bool = False
+    runtime_ready: bool = False
+    runtime_size_bytes: int = RUNTIME_BYTES
     size_bytes: int = 0
     downloaded_bytes: int = 0
     download_job: JobOut | None = None
@@ -90,6 +93,8 @@ class EmbeddingModel(BaseModel):
     recommended: bool
     size_bytes: int
     downloaded: bool
+    runtime_ready: bool
+    runtime_size_bytes: int = RUNTIME_BYTES
 
 
 class EmbedService:
@@ -113,6 +118,8 @@ class EmbedService:
         self._gateway = gateway
         self.index = index or SqliteVecIndex()
         self._embedders: dict[str, LocalEmbedder] = {}
+        self._queries: OrderedDict[tuple, list[float]] = OrderedDict()
+        self.index_version = 0
         self._lock = threading.Lock()  # 索引清空 / 重排队与写向量互斥
         # 一篇文档嵌入完成后调用（图谱自动抽取挂在这里）
         self.on_embedded: Callable[[str], object] | None = None
@@ -126,8 +133,12 @@ class EmbedService:
         if spec is None:
             raise EmbedNotReady("unknown_model", f"未知的内置嵌入模型 {model_id!r}")
         if model_id not in self._embedders:
-            self._embedders[model_id] = LocalEmbedder(spec, self._paths.models)
+            self._embedders.setdefault(model_id, LocalEmbedder(spec, self._paths.models))
         return self._embedders[model_id]
+
+    def close(self) -> None:
+        for embedder in list(self._embedders.values()):
+            embedder.close()
 
     def backend(self) -> Backend:
         """检查当前来源是否可用，不可用时抛 EmbedNotReady。"""
@@ -136,6 +147,8 @@ class EmbedService:
             embedder = self.local_embedder(settings.embedding.local_model)
             if not embedder.is_downloaded():
                 raise EmbedNotReady("model_not_downloaded", "内置嵌入模型尚未下载")
+            if not embedder.runtime_ready():
+                raise EmbedNotReady("runtime_not_installed", "请在检索设置中安装本地推理环境")
 
             async def embed_local(texts: list[str], kind: Kind) -> list[list[float]]:
                 return await asyncio.to_thread(embedder.embed, texts, kind)
@@ -168,11 +181,18 @@ class EmbedService:
         except EmbedNotReady:
             return None
 
-    async def embed_query(self, query: str) -> tuple[str, list[float]] | None:
+    async def embed_query(self, query: str, version: tuple) -> tuple[str, list[float]] | None:
         backend = self.try_backend()
         if backend is None:
             return None
+        key = (backend.key, version, query)
+        if key in self._queries:
+            self._queries.move_to_end(key)
+            return backend.key, self._queries[key]
         [vector] = await backend.embed([query], "query")
+        self._queries[key] = vector
+        if len(self._queries) > 64:
+            self._queries.popitem(last=False)
         return backend.key, vector
 
     # ------------------------------------------------------------ 状态
@@ -186,6 +206,7 @@ class EmbedService:
                 recommended=spec.id == DEFAULT_MODEL,
                 size_bytes=spec.size,
                 downloaded=self.local_embedder(spec.id).is_downloaded(),
+                runtime_ready=self.local_embedder(spec.id).runtime_ready(),
             )
             for spec in MODELS.values()
         ]
@@ -204,6 +225,7 @@ class EmbedService:
             out.local_model = embedder.spec.id
             out.local_label = embedder.spec.label
             out.downloaded = embedder.is_downloaded()
+            out.runtime_ready = embedder.runtime_ready()
             out.size_bytes = embedder.spec.size
             out.downloaded_bytes = embedder.downloaded_bytes()
             out.download_job = self._jobs.find_active("model_download", model=embedder.spec.id)
@@ -211,16 +233,12 @@ class EmbedService:
             state = self.index.state(s)
             if state:
                 out.index_model, out.index_dim = state.model, state.dim
-            out.docs_total = len(
-                s.scalars(
-                    select(DocumentRow.doc_id).where(DocumentRow.parse_status == "ready")
-                ).all()
-            )
-            out.docs_embedded = len(
-                s.scalars(
-                    select(DocumentRow.doc_id).where(DocumentRow.embed_status == "ready")
-                ).all()
-            )
+            out.docs_total, out.docs_embedded = s.execute(
+                select(
+                    func.count().filter(DocumentRow.parse_status == "ready"),
+                    func.count().filter(DocumentRow.embed_status == "ready"),
+                )
+            ).one()
         return out
 
     # ------------------------------------------------------------ 排队
@@ -241,6 +259,10 @@ class EmbedService:
 
     def enqueue_missing(self) -> list[str]:
         """启动、设置变更、模型下载完成后调用：来源 / 模型变了就清空索引，然后给未嵌入的文档排队。"""
+        settings = self._settings.get().embedding
+        for model_id, embedder in list(self._embedders.items()):
+            if settings.source != "local" or model_id != settings.local_model:
+                embedder.unload()
         with self._lock, self._sessions.begin() as s:
             backend = self.try_backend()
             if backend is None:
@@ -270,6 +292,7 @@ class EmbedService:
         return self.enqueue_missing()
 
     def _clear_all(self, s) -> None:
+        self.index_version += 1
         self.index.clear(s)
         s.execute(delete(EmbeddingChunkRow))
         s.execute(update(DocumentRow).values(embed_status="pending"))
@@ -284,14 +307,23 @@ class EmbedService:
 
     async def run_model_download_job(self, ctx: JobContext) -> None:
         embedder = self.local_embedder(ctx.job.payload.get("model"))
-        mirror = self._settings.get().embedding.mirror
+        settings = self._settings.get()
+        portion = 0.0 if embedder.runtime_ready() else 0.45
+
+        async def runtime_progress(value: float, message: str) -> None:
+            await ctx.report(portion * value, f"推理环境 · {message}")
+
+        await embedder.install_runtime(runtime_progress, settings.pypi_mirror)
 
         async def progress(done: int, total: int) -> None:
             mb = 1 << 20
-            await ctx.report(done / total if total else 0, f"{done / mb:.0f} / {total / mb:.0f} MB")
+            await ctx.report(
+                portion + (1 - portion) * (done / total if total else 0),
+                f"模型 · {done / mb:.0f} / {total / mb:.0f} MiB",
+            )
 
         async with httpx.AsyncClient(timeout=DOWNLOAD_TIMEOUT) as client:
-            await embedder.download(client, mirror, progress)
+            await embedder.download(client, settings.embedding.mirror, progress)
         await ctx.report(1.0, f"{embedder.spec.label} 已就绪")
         queued = await asyncio.to_thread(self.enqueue_missing)
         if queued:
@@ -384,6 +416,7 @@ class EmbedService:
             s.execute(
                 update(DocumentRow).where(DocumentRow.doc_id == doc_id).values(embed_status="ready")
             )
+        self.index_version += 1
         self._publish(doc_id)
         return True
 

@@ -80,7 +80,12 @@ def search(s: Session, query: str, doc_id: str | None = None, k: int = 50) -> li
         return []
     if not long_terms:
         return _search_like(s, terms, doc_id, k)
-    where = "blocks_fts MATCH :q" + (" AND doc_id = :d" if doc_id else "")
+    where = "blocks_fts MATCH :q"
+    if doc_id:
+        where += (
+            " AND rowid BETWEEN (SELECT min(rowid) FROM blocks_fts_source WHERE doc_id=:d)"
+            " AND (SELECT max(rowid) FROM blocks_fts_source WHERE doc_id=:d) AND doc_id=:d"
+        )
     # 不用 FTS5 的 snippet()：trigram 分词下它按三字组计长度，片段很短，还会把高亮截在词中间
     rows = s.execute(
         text(

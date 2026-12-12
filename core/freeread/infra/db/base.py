@@ -20,7 +20,7 @@ NAMING_CONVENTION = {
 
 
 # 全文内容表、虚拟表（FTS5、sqlite-vec）及其影子表由迁移或运行时 SQL 管理。
-VIRTUAL_TABLE_PREFIXES = ("blocks_fts", "vec_chunks")
+VIRTUAL_TABLE_PREFIXES = ("blocks_fts", "items_fts", "vec_chunks")
 
 
 def include_name(name, type_, _parent_names) -> bool:
